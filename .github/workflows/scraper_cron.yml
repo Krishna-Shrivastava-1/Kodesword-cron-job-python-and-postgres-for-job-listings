@@ -1,49 +1,19 @@
-
-# name: Scheduled Job Scraper & DB Swap
-
-# on:
-#   workflow_dispatch:
-
-# jobs:
-#   run-scraper:
-#     runs-on: ubuntu-latest
-
-#     steps:
-#       - name: Check out repository code
-#         uses: actions/checkout@v4
-
-#       - name: Set up Python
-#         uses: actions/setup-python@v5
-#         with:
-#           python-version: '3.11'
-#           cache: 'pip'
-
-#       - name: Install dependencies
-#         run: |
-#           python -m pip install --upgrade pip
-#           if [ -f requirements.txt ]; then
-#             pip install -r requirements.txt
-#           fi
-
-#       - name: Run Scraper and Database Swap
-#         env:
-#           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-#         run: |
-#           python main.py
-
-
-
-
-
-
 name: "Scheduled Job Scraper & DB Swap"
 
 on:
   workflow_dispatch:
+  # Uncomment below if you want automatic runs (e.g., every 12 hours)
+  # schedule:
+  #   - cron: '0 */12 * * *'
+
+concurrency:
+  group: job-scraper-db-swap
+  cancel-in-progress: false
 
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
 
     steps:
       - name: "Check out repository code"
@@ -63,16 +33,25 @@ jobs:
           fi
 
       - name: "1. Run Scraper and Neon DB Swap"
+        timeout-minutes: 25
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PYTHONUNBUFFERED: "1"
+          MAX_JOB_AGE_DAYS: "30"
+          MIN_JOBS_TO_SWAP: "3000"
+          LEVER_TREAT_OPEN_AS_FRESH: "true"
+          WORKDAY_FETCH_DETAILS: "true"
+          SMARTRECRUITERS_FETCH_DETAILS: "true"
         run: python main.py
 
       - name: "2. Generate D1 Sync SQL"
+        timeout-minutes: 5
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PYTHONUNBUFFERED: "1"
         run: python sync_d1.py
 
       - name: "Set up Node.js for Wrangler"
@@ -81,6 +60,7 @@ jobs:
           node-version: '22'
 
       - name: "3. Update Cloudflare D1 Database"
+        timeout-minutes: 10
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -90,6 +70,7 @@ jobs:
           npx --yes wrangler@latest d1 execute kodesword-jobs --remote --file=sync.sql --yes
 
       - name: "4. Purge Cloudflare Cache"
+        timeout-minutes: 2
         env:
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
