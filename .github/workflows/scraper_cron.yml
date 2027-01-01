@@ -40,6 +40,7 @@ jobs:
           MAX_JOB_AGE_DAYS: "30"
           MIN_JOBS_TO_SWAP: "3000"
           LEVER_TREAT_OPEN_AS_FRESH: "true"
+          ASHBY_TREAT_OPEN_AS_FRESH: "true"
           WORKDAY_FETCH_DETAILS: "true"
           SMARTRECRUITERS_FETCH_DETAILS: "true"
         run: python main.py
