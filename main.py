@@ -1472,29 +1472,22 @@
 
 
 """
-GlobalTechHarvester v2.1 (Reliability & Scale Fix)
-==================================================
-Fixes vs v2:
-1. FIX  Global per-ATS + global detail-fetch semaphores so max active requests
-        (79) never exceed httpx max_connections (80) -- eliminates PoolTimeout
-        cascades that were silently wiping out boards to [].
-2. FIX  Workday & SmartRecruiters pagination: only capture `total` on offset 0
-        (Workday CXS returns total=0 on page 2+, which previously broke at 40
-        jobs), add duplicate-page loop guards, raise max_pages, and wire up
-        WORKDAY_FETCH_DETAILS / WORKDAY_DETAIL_CONCURRENCY.
-3. FIX  HTTP resilience: separate connect/read/write/pool timeouts, Retry-After
-        header support with jitter, EU fallback ONLY on 404 (not 429), and
-        Greenhouse ?content=false fallback if a giant ?content=true payload
-        times out.
-4. FIX  Discovery probing: per-ATS semaphores, retry on 429/5xx, EU fallback,
-        checks that a board actually has postings before accepting & returning,
-        and skips candidates already in `discovered`.
-5. FIX  Null-safety in Lever/Ashby/SmartRecruiters + gather(return_exceptions=True)
-        + VARCHAR(255) safe truncation matching database.py.
-6. FIX  Precompile geolocation & HTML regexes so CPU work doesn't stall the
-        asyncio event loop during concurrent HTTP downloads.
-7. NEW  Full per-ATS Health & Funnel diagnostics table + optional
-        MIN_JOBS_TO_SWAP safety guard to protect live Neon/D1 data.
+GlobalTechHarvester v2.2 (Fast Discovery + Full Pagination + Pool-Safe)
+=======================================================================
+Changes vs v2.1:
+- FIX  Discovery timeout (25 min hang):
+       * Hard PROBE_MAX_SECONDS budget (default 240s = 4 min) so probing can
+         never hang the GitHub Action; always proceeds to harvesting.
+       * Drops EU double-checks & retry sleeps during probing (kept in harvest).
+       * Uses Greenhouse's tiny /v1/boards/{slug} metadata endpoint for probing
+         instead of downloading full /jobs JSON twice.
+       * Html-unescapes names (fixes "bath-amp-body-works"), rejects non-ASCII
+         slugs (fixes 400 Bad Request), skips generic words ("engineers"), and
+         stops guessing random tool names from free-for-dev / awesome-remote-job
+         (still extracts all direct ATS links from every source).
+       * Deduplicates probe slugs globally and probes dash-slugs before
+         no-separator slugs with live progress logs every 1,000 slugs.
+       * Silences httpx/httpcore INFO log spam.
 """
 
 import asyncio
@@ -1504,6 +1497,7 @@ import logging
 import os
 import random
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
@@ -1519,12 +1513,14 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
+# Silence per-request httpx/httpcore INFO spam
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("GlobalTechHarvester")
 
 # Concurrency budget:
+#   Probe max   = 16 * 4 = 64 <= MAX_CONNECTIONS (80)
 #   Harvest max = 12 + 12 + 12 + 8 + 10 + 10 + 15 = 79 <= MAX_CONNECTIONS (80)
-#   Probe max   = 8 * 4 = 32 <= MAX_CONNECTIONS (80)
-# PoolTimeout cascades are now mathematically prevented.
 MAX_CONNECTIONS = 80
 MAX_KEEPALIVE = 50
 ATS_LIST_CONCURRENCY = {
@@ -1534,7 +1530,9 @@ ATS_LIST_CONCURRENCY = {
     "smartrecruiters": 8,
     "workday": 10,
 }
-PROBE_PER_ATS_CONCURRENCY = 8
+PROBE_PER_ATS_CONCURRENCY = 16
+PROBE_WORKERS = 48
+PROBE_MAX_SECONDS = int(os.getenv("PROBE_MAX_SECONDS", "240"))  # 4-minute cap
 
 WORKDAY_FETCH_DETAILS = os.getenv("WORKDAY_FETCH_DETAILS", "true").lower() == "true"
 WORKDAY_DETAIL_CONCURRENCY = 15
@@ -1543,7 +1541,7 @@ SMARTRECRUITERS_DETAIL_CONCURRENCY = 10
 
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=30.0)
 GREENHOUSE_CONTENT_TIMEOUT = httpx.Timeout(connect=10.0, read=40.0, write=15.0, pool=30.0)
-PROBE_TIMEOUT = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=15.0)
+PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=10.0)
 
 MAX_JOB_AGE_DAYS = int(os.getenv("MAX_JOB_AGE_DAYS", "30"))
 MIN_JOBS_TO_SWAP = int(os.getenv("MIN_JOBS_TO_SWAP", "0"))
@@ -1567,6 +1565,7 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
+# ALL sources are scanned for direct ATS URLs (greenhouse.io/..., lever.co/..., etc.)
 DISCOVERY_SOURCES = [
     "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md",
     "https://raw.githubusercontent.com/SimplifyJobs/Summer2025-Internships/dev/README.md",
@@ -1576,7 +1575,15 @@ DISCOVERY_SOURCES = [
     "https://raw.githubusercontent.com/ripienaar/free-for-dev/master/README.md",
 ]
 
-# Verified high-volume tech seeds
+# Only these hiring-specific lists are used for link-text slug guessing
+# (free-for-dev / awesome-remote-job are full of random tool names like "aliasmail")
+NAME_PROBE_SOURCES = {
+    "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md",
+    "https://raw.githubusercontent.com/SimplifyJobs/Summer2025-Internships/dev/README.md",
+    "https://raw.githubusercontent.com/SimplifyJobs/Summer2026-Internships/dev/README.md",
+    "https://raw.githubusercontent.com/poteto/hiring-without-whiteboards/master/README.md",
+}
+
 CURATED_SEEDS = {
     "greenhouse": ["truecaller", "stripe", "figma", "airbnb", "coinbase", "brex", "postman", "instacart", "datadog"],
     "lever": ["spotify", "palantir", "atlassian"],
@@ -1596,6 +1603,17 @@ RESERVED_SLUGS = {
     "jobs", "careers", "search", "apply", "embed", "about", "terms", "privacy",
     "cookie", "default", "api", "v1", "v0", "postings", "content", "job", "career",
     "en-us", "en", "login", "userhome",
+}
+
+GENERIC_PROBE_WORDS = {
+    "engineers", "engineering", "developers", "developer", "designers", "designer",
+    "hiring", "remote", "hybrid", "onsite", "docs", "documentation", "blog", "wiki",
+    "guide", "tutorial", "github", "gitlab", "twitter", "linkedin", "youtube",
+    "discord", "slack", "reddit", "medium", "email", "mail", "support", "help",
+    "contact", "home", "pricing", "features", "security", "status", "signup",
+    "download", "install", "demo", "sdk", "cli", "app", "web", "mobile", "free",
+    "open", "source", "list", "awesome", "index", "table", "contents", "software",
+    "data", "cloud", "tech", "india", "global", "world", "portal", "site", "page",
 }
 
 
@@ -1771,7 +1789,6 @@ RE_WHITESPACE = re.compile(r"\s+")
 RE_SCRIPT_STYLE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.I | re.S)
 RE_HTML_TAGS = re.compile(r"<[^>]+>")
 
-# Precompiled geolocation matchers (prevents stalling the asyncio event loop)
 RE_CITIES_COMPILED = [
     (re.compile(rf"\b{re.escape(city_key)}\b"), alpha2, city_name)
     for city_key, (alpha2, city_name) in sorted(
@@ -1811,7 +1828,6 @@ def parse_geo_location(raw_text: str) -> dict:
             "continent": "Global", "workplace_type": "Remote", "location_display": "Worldwide (Remote)",
         }
 
-    # 1. Known tech cities (longest first)
     for pattern, alpha2, city_name in RE_CITIES_COMPILED:
         if pattern.search(loc_lower):
             country_name, continent = ISO_COUNTRY_CONTINENT.get(alpha2, (alpha2, "Unknown"))
@@ -1823,7 +1839,6 @@ def parse_geo_location(raw_text: str) -> dict:
                 "continent": continent, "workplace_type": workplace_type, "location_display": display_str,
             }
 
-    # 2. India (broad)
     if RE_INDIA.search(loc_lower):
         display_str = "India" if workplace_type == "On-site" else f"India ({workplace_type})"
         return {
@@ -1831,7 +1846,6 @@ def parse_geo_location(raw_text: str) -> dict:
             "continent": "Asia", "workplace_type": workplace_type, "location_display": display_str,
         }
 
-    # 3. US states -- full names first, then abbreviations
     for pattern, state_name in RE_US_STATES_COMPILED:
         if pattern.search(loc_lower):
             display_str = f"{state_name}, United States"
@@ -1854,7 +1868,6 @@ def parse_geo_location(raw_text: str) -> dict:
                 "continent": "North America", "workplace_type": workplace_type, "location_display": display_str,
             }
 
-    # 4. Bare ISO2 / common aliases
     for token in tokens:
         alpha2 = ISO2_ALIASES.get(token)
         if alpha2 and alpha2 in ISO_COUNTRY_CONTINENT:
@@ -1865,7 +1878,6 @@ def parse_geo_location(raw_text: str) -> dict:
                 "continent": continent, "workplace_type": workplace_type, "location_display": display_str,
             }
 
-    # 5. Full ISO country names
     for pattern, alpha2, country_name, continent in RE_COUNTRIES_COMPILED:
         if pattern.search(loc_lower):
             display_str = country_name if workplace_type == "On-site" else f"{country_name} ({workplace_type})"
@@ -1874,7 +1886,6 @@ def parse_geo_location(raw_text: str) -> dict:
                 "continent": continent, "workplace_type": workplace_type, "location_display": display_str,
             }
 
-    # 6. Remote with no verifiable country
     if is_remote:
         return {
             "city": None, "state": None, "country": "Worldwide", "country_code": "GLOBAL",
@@ -2235,8 +2246,6 @@ async def fetch_greenhouse(client: httpx.AsyncClient, slug: str, sem: asyncio.Se
     eu_base = f"https://boards-api.eu.greenhouse.io/v1/boards/{slug}/jobs"
 
     async with sem:
-        res = None
-        data = None
         try:
             try:
                 res = await _request_with_retry(
@@ -2244,13 +2253,11 @@ async def fetch_greenhouse(client: httpx.AsyncClient, slug: str, sem: asyncio.Se
                     headers=HEADERS, timeout=GREENHOUSE_CONTENT_TIMEOUT,
                 )
             except (httpx.TransportError, httpx.TimeoutException) as e:
-                # Giant content=true payload timed out -- fall back to lightweight list
                 logger.warning(f"greenhouse:{slug} content=true failed ({e}), retrying without content")
                 res = await _request_with_retry(
                     client, "GET", us_base, headers=HEADERS, timeout=HTTP_TIMEOUT,
                 )
 
-            # Only fall back to EU host on 404 (not on 429 / 5xx!)
             if res.status_code == 404:
                 try:
                     res = await _request_with_retry(
@@ -2334,7 +2341,7 @@ async def fetch_lever(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
     comp_name = slug.replace("-", " ").title()
     page_size = 100
     offset = 0
-    max_pages = 30  # safety cap: 3,000 postings per company
+    max_pages = 30
     base_url = f"https://api.lever.co/v0/postings/{slug}"
     seen_ext_ids = set()
     all_raw = []
@@ -2345,7 +2352,6 @@ async def fetch_lever(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
             url = f"{base_url}?mode=json&limit={page_size}&skip={offset}"
             try:
                 res = await _request_with_retry(client, "GET", url, headers=HEADERS)
-                # Detect EU-hosted tenant once on page 0 (only on 404, not 429)
                 if page_idx == 0 and res.status_code == 404:
                     eu_base = f"https://api.eu.lever.co/v0/postings/{slug}"
                     res = await _request_with_retry(
@@ -2587,7 +2593,7 @@ async def fetch_smartrecruiters(
     comp_name = slug.replace("-", " ").title()
     offset = 0
     page_size = 100
-    max_pages = 30  # safety cap: 3,000 postings per company
+    max_pages = 30
     total_found = 0
     got_ok = False
     raw_count = 0
@@ -2623,7 +2629,6 @@ async def fetch_smartrecruiters(
             if not content:
                 break
 
-            # Capture totalFound on page 0 ONLY (some APIs omit/zero it on later pages)
             if page_idx == 0:
                 total_found = int(data.get("totalFound") or 0)
 
@@ -2832,9 +2837,7 @@ async def fetch_workday(
             if not postings:
                 break
 
-            # CRITICAL FIX: Workday CXS returns accurate `total` ONLY on offset 0
-            # and frequently returns `total: 0` on page 2+. Reading it on every
-            # page previously aborted pagination after just 40 postings!
+            # Workday CXS returns accurate `total` ONLY on offset 0 (often 0 on page 2+)
             if page_idx == 0:
                 total = int(data.get("total") or 0)
 
@@ -2939,7 +2942,7 @@ async def fetch_workday(
 
 
 # =====================================================================
-# 7. DISCOVERY & SEED PROBING
+# 7. FAST DISCOVERY & TIME-BUDGETED PROBING
 # =====================================================================
 
 ATS_URL_PATTERNS = {
@@ -2950,21 +2953,44 @@ ATS_URL_PATTERNS = {
     "workday": re.compile(r"https?://([a-zA-Z0-9_\-\.]+\.myworkdayjobs\.com)/(?:[a-zA-Z]{2}(?:-[a-zA-Z]{2})?/)?([a-zA-Z0-9_\-]+)", re.I),
 }
 
+RE_ASCII_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}$")
+RE_LEGAL_SUFFIXES = re.compile(
+    r"\b(inc|corp|corporation|ltd|limited|llc|plc|holdings|holding|technologies|"
+    r"technology|group|co|company|india|enterprises|international|solutions|"
+    r"services|systems|industries)\b\.?",
+    re.I,
+)
+
 
 def clean_slug_candidates(raw_name: str) -> list:
     if not raw_name:
         return []
-    cleaned = re.sub(r"\b(inc|corp|corporation|ltd|llc|holdings|technologies|technology|group|co|india)\b\.?", "", raw_name, flags=re.I)
-    cleaned = re.sub(r"[^\w\s-]", "", cleaned).strip().lower()
-    slug_dash = re.sub(r"[\s_]+", "-", cleaned)
+    unescaped = html_lib.unescape(raw_name)
+    cleaned = RE_LEGAL_SUFFIXES.sub("", unescaped)
+    cleaned = re.sub(r"[^a-zA-Z0-9\s-]", "", cleaned).strip().lower()
+    # Reject names that had non-ASCII characters (prevents 400 Bad Request slugs)
+    if not cleaned or not cleaned.isascii():
+        return []
+    slug_dash = re.sub(r"[\s_]+", "-", cleaned).strip("-")
     slug_no_sep = re.sub(r"[\s_-]+", "", cleaned)
-    return [c for c in dict.fromkeys([slug_dash, slug_no_sep]) if len(c) >= 2 and c not in RESERVED_SLUGS]
+    out = []
+    for c in (slug_dash, slug_no_sep):
+        if (
+            c not in out
+            and RE_ASCII_SLUG.match(c)
+            and not c.isdigit()
+            and c not in RESERVED_SLUGS
+            and c not in GENERIC_PROBE_WORDS
+        ):
+            out.append(c)
+    return out
 
 
 def normalize_company_key(raw_name: str) -> str:
     if not raw_name:
         return ""
-    cleaned = re.sub(r"\b(inc|corp|corporation|ltd|llc|holdings|technologies|technology|group|co|india)\b\.?", "", raw_name, flags=re.I)
+    unescaped = html_lib.unescape(raw_name)
+    cleaned = RE_LEGAL_SUFFIXES.sub("", unescaped)
     cleaned = re.sub(r"[^\w\s-]", "", cleaned).strip().lower()
     return re.sub(r"[\s_-]+", "", cleaned)
 
@@ -2991,12 +3017,13 @@ def _extract_ats_links(text: str, discovered: dict) -> int:
 
 
 def _board_has_jobs(ats: str, res: httpx.Response) -> bool:
+    if ats == "greenhouse":
+        # Tiny metadata endpoint (/v1/boards/{slug}) returns 200 only for real boards
+        return True
     try:
         data = res.json()
     except Exception:
         return False
-    if ats == "greenhouse":
-        return isinstance(data, dict) and len(data.get("jobs") or []) > 0
     if ats == "lever":
         return isinstance(data, list) and len(data) > 0
     if ats == "ashby":
@@ -3006,30 +3033,23 @@ def _board_has_jobs(ats: str, res: httpx.Response) -> bool:
     return False
 
 
-async def verify_board(client: httpx.AsyncClient, ats: str, slug: str) -> str:
+async def verify_board_fast(client: httpx.AsyncClient, ats: str, slug: str) -> str:
     """
-    Returns one of: 'found', 'empty', 'not_found', 'rate_limited', 'error'.
-    Retries on 429/5xx/timeouts so valid boards aren't lost under GitHub Actions load,
-    and checks that the board actually has postings before accepting it.
+    Fast, single-shot probe (no EU double-check, no retry sleeps).
+    Uses Greenhouse's tiny /v1/boards/{slug} endpoint (~200 bytes) instead of
+    downloading the full /jobs JSON twice.
     """
     url_map = {
-        "greenhouse": f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs",
+        "greenhouse": f"https://boards-api.greenhouse.io/v1/boards/{slug}",
         "lever": f"https://api.lever.co/v0/postings/{slug}?limit=1",
         "ashby": f"https://api.ashbyhq.com/posting-api/job-board/{slug}",
         "smartrecruiters": f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=1",
     }
-    eu_map = {
-        "greenhouse": f"https://boards-api.eu.greenhouse.io/v1/boards/{slug}/jobs",
-        "lever": f"https://api.eu.lever.co/v0/postings/{slug}?limit=1",
-    }
     try:
-        res = await _request_with_retry(client, "GET", url_map[ats], headers=HEADERS, timeout=PROBE_TIMEOUT, retries=2)
-        if res.status_code == 404 and ats in eu_map:
-            res = await _request_with_retry(client, "GET", eu_map[ats], headers=HEADERS, timeout=PROBE_TIMEOUT, retries=2)
-
+        res = await client.get(url_map[ats], headers=HEADERS, timeout=PROBE_TIMEOUT)
         if res.status_code == 200:
             return "found" if _board_has_jobs(ats, res) else "empty"
-        if res.status_code == 404:
+        if res.status_code in (400, 404):
             return "not_found"
         if res.status_code == 429:
             return "rate_limited"
@@ -3052,10 +3072,11 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
                 added = _extract_ats_links(text, discovered)
                 logger.info(f"  • Source OK ({added:>4} new boards): {url}")
 
-                for link_match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", text):
-                    name = re.sub(r"[\*\_`]", "", link_match.group(1)).strip()
-                    if 2 <= len(name) <= 35 and not re.search(r"\b(apply|link|here|source|readme|sponsor)\b", name, re.I):
-                        candidate_names.add(name)
+                if url in NAME_PROBE_SOURCES:
+                    for link_match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", text):
+                        name = re.sub(r"[\*\_`]", "", link_match.group(1)).strip()
+                        if 2 <= len(name) <= 35 and not re.search(r"\b(apply|link|here|source|readme|sponsor)\b", name, re.I):
+                            candidate_names.add(name)
             else:
                 logger.warning(f"  • Source HTTP {res.status_code}: {url}")
         except Exception as e:
@@ -3074,12 +3095,11 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
                     if cname:
                         candidate_names.add(cname)
                         companies_meta[normalize_company_key(cname)] = {
-                            "company_name": cname,
+                            "company_name": html_lib.unescape(cname).strip(),
                             "company_website": item.get("website"),
                             "company_hq_country": item.get("country"),
                             "company_symbol": item.get("symbol"),
                         }
-                    # Extract direct ATS URLs if present in company_career_pages.json
                     for field in ("careers_url", "career_url", "jobs_url", "url", "website", "ats_url"):
                         val = item.get(field)
                         if isinstance(val, str) and val:
@@ -3089,44 +3109,95 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
         except Exception as e:
             logger.warning(f"Could not load {COMPANIES_JSON_FILE}: {e}")
 
-    probe_stats = {"checked": 0, "found": 0, "rate_limited": 0, "errors": 0, "skipped_known": 0}
+    # Build deduplicated slug list: primary (dash) slugs FIRST, alternate (no-sep) SECOND
+    primary_slugs = []
+    alt_slugs = []
+    seen_slugs = set()
+    known_any = set().union(
+        discovered["greenhouse"], discovered["lever"],
+        discovered["ashby"], discovered["smartrecruiters"],
+    )
+
+    for name in sorted(candidate_names):
+        cands = clean_slug_candidates(name)
+        if not cands:
+            continue
+        if any(c in known_any for c in cands):
+            continue
+        if cands[0] not in seen_slugs:
+            seen_slugs.add(cands[0])
+            primary_slugs.append(cands[0])
+        if len(cands) > 1 and cands[1] not in seen_slugs:
+            seen_slugs.add(cands[1])
+            alt_slugs.append(cands[1])
+
+    all_probe_slugs = primary_slugs + alt_slugs
+    total_slugs = len(all_probe_slugs)
+
+    logger.info(
+        f"Probing {total_slugs:,} unique slugs ({len(primary_slugs):,} primary + {len(alt_slugs):,} alt) "
+        f"from {len(candidate_names):,} candidates (time budget: {PROBE_MAX_SECONDS}s)..."
+    )
+
+    probe_queue = asyncio.Queue()
+    for s in all_probe_slugs:
+        probe_queue.put_nowait(s)
+
+    probe_stats = {"slugs_done": 0, "requests": 0, "found": 0, "rate_limited": 0, "errors": 0}
     ats_probe_sems = {
         ats: asyncio.Semaphore(PROBE_PER_ATS_CONCURRENCY)
         for ats in ("greenhouse", "lever", "ashby", "smartrecruiters")
     }
+    start_t = time.monotonic()
+    deadline = start_t + PROBE_MAX_SECONDS
+    budget_hit = False
 
-    async def probe(name: str):
-        candidates = clean_slug_candidates(name)
-        if not candidates:
-            return
-        # Skip probing if any slug variant is already discovered on any ATS
-        for slug in candidates:
+    async def worker():
+        nonlocal budget_hit
+        while True:
+            if time.monotonic() >= deadline:
+                budget_hit = True
+                return
+            try:
+                slug = probe_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+
             for ats in ("greenhouse", "lever", "ashby", "smartrecruiters"):
-                if slug in discovered[ats]:
-                    probe_stats["skipped_known"] += 1
+                if time.monotonic() >= deadline:
+                    budget_hit = True
                     return
-        for slug in candidates:
-            for ats in ("greenhouse", "lever", "ashby", "smartrecruiters"):
+                if slug in discovered[ats]:
+                    break
                 async with ats_probe_sems[ats]:
-                    status = await verify_board(client, ats, slug)
-                probe_stats["checked"] += 1
+                    status = await verify_board_fast(client, ats, slug)
+                probe_stats["requests"] += 1
                 if status == "found":
                     discovered[ats].add(slug)
                     probe_stats["found"] += 1
-                    return
+                    break
                 if status == "rate_limited":
                     probe_stats["rate_limited"] += 1
                 elif status == "error":
                     probe_stats["errors"] += 1
 
-    logger.info(f"Probing {len(candidate_names)} candidate companies across ATS platforms...")
-    await asyncio.gather(*(probe(n) for n in candidate_names), return_exceptions=True)
+            probe_stats["slugs_done"] += 1
+            if probe_stats["slugs_done"] % 1000 == 0:
+                elapsed = time.monotonic() - start_t
+                logger.info(
+                    f"  • Probe progress: {probe_stats['slugs_done']:,}/{total_slugs:,} slugs | "
+                    f"+{probe_stats['found']} new boards | {probe_stats['rate_limited']} rate-limited | "
+                    f"{elapsed:.0f}s elapsed"
+                )
+
+    await asyncio.gather(*(worker() for _ in range(PROBE_WORKERS)))
+
+    elapsed = time.monotonic() - start_t
+    budget_note = " (stopped at time budget)" if budget_hit else ""
     logger.info(
-        f"Probe summary: {probe_stats['found']} new active boards found | "
-        f"{probe_stats['skipped_known']} already known | "
-        f"{probe_stats['checked']} requests | "
-        f"{probe_stats['rate_limited']} rate-limited | "
-        f"{probe_stats['errors']} errors"
+        f"Probe summary{budget_note}: {probe_stats['slugs_done']:,}/{total_slugs:,} slugs in {elapsed:.1f}s | "
+        f"+{probe_stats['found']} new active boards | {probe_stats['requests']:,} requests | "
+        f"{probe_stats['rate_limited']} rate-limited | {probe_stats['errors']} errors"
     )
     return discovered, companies_meta
 
@@ -3153,6 +3224,7 @@ async def main():
         for ats_name, s_set in targets.items():
             logger.info(f"  • {ats_name.title():<18}: {len(s_set):>4} boards")
 
+        harvest_start = time.monotonic()
         tasks = []
         for slug in targets["greenhouse"]:
             tasks.append(fetch_greenhouse(client, slug, ats_sems["greenhouse"]))
@@ -3166,6 +3238,7 @@ async def main():
             tasks.append(fetch_workday(client, w_target, ats_sems["workday"], workday_detail_sem))
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        logger.info(f"Harvest finished in {time.monotonic() - harvest_start:.1f}s")
 
     seen_ids = set()
     clean_jobs = []
@@ -3188,9 +3261,8 @@ async def main():
                 job["company_symbol"] = meta.get("company_symbol")
                 clean_jobs.append(job)
 
-    ats_breakdown, countries, emp_types, exp_levels = {}, {}, {}, {}
+    countries, emp_types, exp_levels = {}, {}, {}
     for job in clean_jobs:
-        ats_breakdown[job["ats_source"]] = ats_breakdown.get(job["ats_source"], 0) + 1
         countries[job["country"]] = countries.get(job["country"], 0) + 1
         emp_types[job["employment_type"]] = emp_types.get(job["employment_type"], 0) + 1
         exp_levels[job["experience_level"]] = exp_levels.get(job["experience_level"], 0) + 1
