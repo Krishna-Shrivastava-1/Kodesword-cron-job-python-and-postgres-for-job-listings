@@ -13,7 +13,7 @@ concurrency:
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: "Check out repository code"
@@ -33,7 +33,7 @@ jobs:
           fi
 
       - name: "1. Run Scraper and Neon DB Swap"
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PYTHONUNBUFFERED: "1"

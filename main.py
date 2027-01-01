@@ -1472,22 +1472,23 @@
 
 
 """
-GlobalTechHarvester v2.2 (Fast Discovery + Full Pagination + Pool-Safe)
-=======================================================================
-Changes vs v2.1:
-- FIX  Discovery timeout (25 min hang):
-       * Hard PROBE_MAX_SECONDS budget (default 240s = 4 min) so probing can
-         never hang the GitHub Action; always proceeds to harvesting.
-       * Drops EU double-checks & retry sleeps during probing (kept in harvest).
-       * Uses Greenhouse's tiny /v1/boards/{slug} metadata endpoint for probing
-         instead of downloading full /jobs JSON twice.
-       * Html-unescapes names (fixes "bath-amp-body-works"), rejects non-ASCII
-         slugs (fixes 400 Bad Request), skips generic words ("engineers"), and
-         stops guessing random tool names from free-for-dev / awesome-remote-job
-         (still extracts all direct ATS links from every source).
-       * Deduplicates probe slugs globally and probes dash-slugs before
-         no-separator slugs with live progress logs every 1,000 slugs.
-       * Silences httpx/httpcore INFO log spam.
+GlobalTechHarvester v2.3 (Workday/Ashby 429 Recovery + Pure-Tech Taxonomy Fix)
+==============================================================================
+Fixes directly driven by live ATS Health & Funnel telemetry:
+1. FIX  Workday 173/220 boards (79%) were hitting HTTP 429:
+        - Drops Workday list concurrency (10 -> 3) and detail concurrency (15 -> 4).
+        - Adds per-host Origin / Referer / Accept-Language headers + page pacing.
+        - True two-phase execution: ALL Workday list pagination finishes BEFORE
+          detail requests begin (stops self-inflicted 429s).
+        - Cooldown Pass 2 retry queue for any Workday/Ashby board that got 429.
+2. FIX  Ashby 24/106 boards were hitting HTTP 429:
+        - Drops Ashby concurrency (12 -> 4) + Pass 2 cooldown retry.
+        - Adds optional ASHBY_TREAT_OPEN_AS_FRESH env flag (default false).
+3. FIX  ROLE_TAXONOMY was missing pure-tech titles (Member of Technical Staff,
+        SDE, Research Engineer/Scientist, Forward Deployed, Solutions Architect,
+        Network/Database/DBA, Silicon/RTL/VLSI/Verification/Kernel/Compiler/CUDA,
+        DevSecOps/SecOps, language- & platform-specific engineer/developer roles)
+        while keeping DISQUALIFIED_ROLES blocking non-tech postings.
 """
 
 import asyncio
@@ -1513,29 +1514,31 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
-# Silence per-request httpx/httpcore INFO spam
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("GlobalTechHarvester")
 
-# Concurrency budget:
-#   Probe max   = 16 * 4 = 64 <= MAX_CONNECTIONS (80)
-#   Harvest max = 12 + 12 + 12 + 8 + 10 + 10 + 15 = 79 <= MAX_CONNECTIONS (80)
 MAX_CONNECTIONS = 80
 MAX_KEEPALIVE = 50
 ATS_LIST_CONCURRENCY = {
     "greenhouse": 12,
     "lever": 12,
-    "ashby": 12,
+    "ashby": 4,            # lowered from 12 (24/106 boards hit 429)
     "smartrecruiters": 8,
-    "workday": 10,
+    "workday": 3,          # lowered from 10 (173/220 boards hit 429)
 }
+RETRY_PASS_COOLDOWN_SECS = int(os.getenv("RETRY_PASS_COOLDOWN_SECS", "20"))
+RETRY_PASS_CONCURRENCY = 2
+WORKDAY_PAGE_DELAY_SECS = float(os.getenv("WORKDAY_PAGE_DELAY_SECS", "0.15"))
+ASHBY_REQ_DELAY_SECS = float(os.getenv("ASHBY_REQ_DELAY_SECS", "0.15"))
+
 PROBE_PER_ATS_CONCURRENCY = 16
 PROBE_WORKERS = 48
-PROBE_MAX_SECONDS = int(os.getenv("PROBE_MAX_SECONDS", "240"))  # 4-minute cap
+PROBE_MAX_SECONDS = int(os.getenv("PROBE_MAX_SECONDS", "240"))
 
 WORKDAY_FETCH_DETAILS = os.getenv("WORKDAY_FETCH_DETAILS", "true").lower() == "true"
-WORKDAY_DETAIL_CONCURRENCY = 15
+WORKDAY_DETAIL_CONCURRENCY = 4   # lowered from 15 (106 detail fails under burst)
+WORKDAY_DETAIL_DELAY_SECS = float(os.getenv("WORKDAY_DETAIL_DELAY_SECS", "0.10"))
 SMARTRECRUITERS_FETCH_DETAILS = os.getenv("SMARTRECRUITERS_FETCH_DETAILS", "true").lower() == "true"
 SMARTRECRUITERS_DETAIL_CONCURRENCY = 10
 
@@ -1550,10 +1553,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 COMPANIES_JSON_FILE = os.path.join(BASE_DIR, "company_career_pages.json")
 
 MAX_RETRIES = 3
-RETRY_BACKOFF_BASE = 0.75  # seconds
-MAX_RETRY_AFTER_SECS = 10.0
+RETRY_BACKOFF_BASE = 0.85
+MAX_RETRY_AFTER_SECS = 25.0
 
 LEVER_TREAT_OPEN_AS_FRESH = os.getenv("LEVER_TREAT_OPEN_AS_FRESH", "true").lower() == "true"
+ASHBY_TREAT_OPEN_AS_FRESH = os.getenv("ASHBY_TREAT_OPEN_AS_FRESH", "false").lower() == "true"
 MAX_DESCRIPTION_CHARS = 20000
 
 NOW_UTC = datetime.now(timezone.utc)
@@ -1563,9 +1567,9 @@ UUID_NAMESPACE = uuid.UUID("e30fa982-1275-40dc-84e4-7d52f6b8a8b1")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
-# ALL sources are scanned for direct ATS URLs (greenhouse.io/..., lever.co/..., etc.)
 DISCOVERY_SOURCES = [
     "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md",
     "https://raw.githubusercontent.com/SimplifyJobs/Summer2025-Internships/dev/README.md",
@@ -1575,8 +1579,6 @@ DISCOVERY_SOURCES = [
     "https://raw.githubusercontent.com/ripienaar/free-for-dev/master/README.md",
 ]
 
-# Only these hiring-specific lists are used for link-text slug guessing
-# (free-for-dev / awesome-remote-job are full of random tool names like "aliasmail")
 NAME_PROBE_SOURCES = {
     "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md",
     "https://raw.githubusercontent.com/SimplifyJobs/Summer2025-Internships/dev/README.md",
@@ -1673,7 +1675,6 @@ ISO_COUNTRY_CONTINENT = {
 }
 
 GLOBAL_CITIES_MAP = {
-    # India Tech Hubs
     "bengaluru": ("IN", "Bengaluru"), "bangalore": ("IN", "Bengaluru"),
     "hyderabad": ("IN", "Hyderabad"), "pune": ("IN", "Pune"),
     "mumbai": ("IN", "Mumbai"), "gurgaon": ("IN", "Gurugram"),
@@ -1684,7 +1685,6 @@ GLOBAL_CITIES_MAP = {
     "coimbatore": ("IN", "Coimbatore"), "trivandrum": ("IN", "Thiruvananthapuram"),
     "thiruvananthapuram": ("IN", "Thiruvananthapuram"), "indore": ("IN", "Indore"),
     "chandigarh": ("IN", "Chandigarh"), "jaipur": ("IN", "Jaipur"),
-    # North America
     "san francisco": ("US", "San Francisco"),
     "new york": ("US", "New York"), "nyc": ("US", "New York"),
     "seattle": ("US", "Seattle"), "austin": ("US", "Austin"),
@@ -1707,7 +1707,6 @@ GLOBAL_CITIES_MAP = {
     "montreal": ("CA", "Montreal"), "waterloo": ("CA", "Waterloo"),
     "ottawa": ("CA", "Ottawa"), "calgary": ("CA", "Calgary"),
     "mexico city": ("MX", "Mexico City"), "guadalajara": ("MX", "Guadalajara"),
-    # Europe
     "london": ("GB", "London"), "manchester": ("GB", "Manchester"),
     "edinburgh": ("GB", "Edinburgh"), "bristol": ("GB", "Bristol"),
     "cambridge, uk": ("GB", "Cambridge"),
@@ -1727,7 +1726,6 @@ GLOBAL_CITIES_MAP = {
     "oslo": ("NO", "Oslo"), "prague": ("CZ", "Prague"),
     "budapest": ("HU", "Budapest"), "bucharest": ("RO", "Bucharest"),
     "athens": ("GR", "Athens"), "kyiv": ("UA", "Kyiv"),
-    # APAC & Others
     "singapore": ("SG", "Singapore"), "tokyo": ("JP", "Tokyo"),
     "osaka": ("JP", "Osaka"), "sydney": ("AU", "Sydney"),
     "melbourne": ("AU", "Melbourne"), "brisbane": ("AU", "Brisbane"),
@@ -1741,7 +1739,6 @@ GLOBAL_CITIES_MAP = {
     "bangkok": ("TH", "Bangkok"), "jakarta": ("ID", "Jakarta"),
     "manila": ("PH", "Manila"), "kuala lumpur": ("MY", "Kuala Lumpur"),
     "ho chi minh city": ("VN", "Ho Chi Minh City"), "hanoi": ("VN", "Hanoi"),
-    # LatAm & Africa
     "sao paulo": ("BR", "Sao Paulo"), "são paulo": ("BR", "Sao Paulo"),
     "rio de janeiro": ("BR", "Rio de Janeiro"),
     "buenos aires": ("AR", "Buenos Aires"), "bogota": ("CO", "Bogota"),
@@ -1946,29 +1943,53 @@ DISQUALIFIED_ROLES = re.compile(
 ROLE_TAXONOMY = [
     ("AI / ML & Data Science", re.compile(
         r"\b(machine learning|ml engineer|deep learning|computer vision|nlp|data scientist|"
-        r"llm engineer|ai engineer|ai researcher|genai|applied scientist|mlops)\b", re.I)),
+        r"research scientist|research engineer|ai scientist|llm engineer|ai engineer|ai researcher|"
+        r"genai|applied scientist|mlops|ai/ml)\b", re.I)),
     ("Data Engineering & BI", re.compile(
-        r"\b(data engineer|bi engineer|data architect|analytics engineer|big data|etl)\b", re.I)),
+        r"\b(data engineer|bi engineer|bi developer|bi analyst|business intelligence|"
+        r"data architect|analytics engineer|data analyst|big data|etl|database engineer|"
+        r"database administrator|\bdba\b)\b", re.I)),
     ("Cloud, DevOps & SRE", re.compile(
-        r"\b(devops|sre|site reliability|cloud engineer|platform engineer|infrastructure engineer|"
-        r"cloud architect|kubernetes engineer|sysadmin|systems engineer|linux administrator)\b", re.I)),
+        r"\b(devops|devsecops|sre|site reliability|reliability engineer|cloud engineer|"
+        r"platform engineer|infrastructure engineer|cloud architect|kubernetes engineer|"
+        r"sysadmin|systems engineer|system engineer|network engineer|linux administrator|"
+        r"release engineer|build engineer|performance engineer|distributed systems)\b", re.I)),
     ("Cybersecurity", re.compile(
-        r"\b(cybersecurity|security engineer|infosec|appsec|soc analyst|penetration tester|"
-        r"security architect|incident response|vulnerability)\b", re.I)),
+        r"\b(cybersecurity|security engineer|security researcher|infosec|appsec|secops|"
+        r"soc analyst|penetration tester|security architect|cloud security|iam engineer|"
+        r"incident response|threat intelligence|vulnerability|reverse engineer|cryptography)\b", re.I)),
     ("Mobile Engineering", re.compile(
-        r"\b(ios engineer|android engineer|mobile developer|swift developer|kotlin developer|react native|flutter)\b", re.I)),
+        r"\b(ios engineer|ios developer|android engineer|android developer|mobile developer|"
+        r"mobile engineer|swift developer|kotlin developer|react native|flutter)\b", re.I)),
     ("Hardware & Embedded", re.compile(
-        r"\b(embedded engineer|firmware|hardware engineer|asic|fpga|pcb|robotics|mechatronics)\b", re.I)),
+        r"\b(embedded|firmware|hardware engineer|asic|fpga|pcb|robotics|mechatronics|"
+        r"silicon engineer|soc engineer|rtl engineer|vlsi|dft engineer|dfx|"
+        r"verification engineer|validation engineer|kernel engineer|compiler engineer|"
+        r"gpu engineer|cuda|graphics engineer|simulation engineer)\b", re.I)),
     ("QA & Automation", re.compile(
-        r"\b(qa engineer|quality assurance|sdet|test automation|software test)\b", re.I)),
+        r"\b(qa engineer|quality assurance|sdet|test automation|software test|test engineer)\b", re.I)),
     ("Engineering Management", re.compile(
-        r"\b(engineering manager|director of engineering|vp of engineering|tech lead|chief architect|cto)\b", re.I)),
+        r"\b(engineering manager|director of engineering|vp of engineering|tech lead|"
+        r"chief architect|\bcto\b|principal architect|enterprise architect)\b", re.I)),
     ("Software Engineering", re.compile(
-        r"\b(software|developer|swe|fullstack|full-stack|backend|back-end|"
-        r"frontend|front-end|web developer|api engineer|application engineer)\b", re.I)),
+        r"\b(software|developer|swe|\bsde\b|sde[-\s]?(?:i{1,3}|1|2|3|4)|"
+        r"member of technical staff|founding engineer|forward deployed|"
+        r"fullstack|full-stack|backend|back-end|frontend|front-end|"
+        r"web developer|api engineer|application engineer|integration engineer|"
+        r"solutions architect|solutions engineer|customer engineer|technical architect|"
+        r"systems architect|system architect|blockchain engineer|smart contract|solidity|web3)\b|"
+        r"\b(python|java|golang|rust|node\.?js|react|angular|vue|typescript|c\+\+|c#|\.net|"
+        r"ruby|php|scala|kotlin|swift|salesforce|sap|servicenow|workday|snowflake|"
+        r"databricks|spark|kafka|kubernetes|terraform)\s+(?:software\s+)?"
+        r"(?:developer|engineer|architect|administrator)\b",
+        re.I,
+    )),
 ]
 
-STRONG_TECH_ANCHOR = re.compile(r"\b(software|swe|developer|engineer|data scientist|architect|sdet)\b", re.I)
+STRONG_TECH_ANCHOR = re.compile(
+    r"\b(software|swe|sde|developer|engineer|data scientist|architect|sdet|member of technical staff)\b",
+    re.I,
+)
 
 YEARS_EXP_RE = re.compile(
     r"(\d{1,2})\s*(?:\+)?\s*(?:-|to|–|—)?\s*(\d{1,2})?\+?\s*(?:years?|yrs?)\s*"
@@ -2205,7 +2226,7 @@ def _retry_delay(res, attempt: int) -> float:
                 return min(max(float(ra), 0.5), MAX_RETRY_AFTER_SECS)
             except ValueError:
                 pass
-    return min(RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0.0, 0.4), MAX_RETRY_AFTER_SECS)
+    return min(RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0.1, 0.6), MAX_RETRY_AFTER_SECS)
 
 
 async def _request_with_retry(
@@ -2274,11 +2295,9 @@ async def fetch_greenhouse(client: httpx.AsyncClient, slug: str, sem: asyncio.Se
                 return []
             if res.status_code == 429:
                 stats["boards_429"] += 1
-                logger.warning(f"greenhouse:{slug} rate-limited (429)")
                 return []
             if res.status_code != 200:
                 stats["boards_error"] += 1
-                logger.warning(f"greenhouse:{slug} HTTP {res.status_code}")
                 return []
 
             data = res.json()
@@ -2368,12 +2387,10 @@ async def fetch_lever(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
                 if res.status_code == 429:
                     if page_idx == 0:
                         stats["boards_429"] += 1
-                    logger.warning(f"lever:{slug} rate-limited (429) at offset {offset}")
                     break
                 if res.status_code != 200:
                     if page_idx == 0:
                         stats["boards_error"] += 1
-                    logger.warning(f"lever:{slug} HTTP {res.status_code} at offset {offset}")
                     break
 
                 page = res.json()
@@ -2453,36 +2470,45 @@ async def fetch_lever(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
     return jobs
 
 
-async def fetch_ashby(client: httpx.AsyncClient, slug: str, sem: asyncio.Semaphore) -> list:
+async def fetch_ashby(
+    client: httpx.AsyncClient,
+    slug: str,
+    sem: asyncio.Semaphore,
+    is_retry_pass: bool = False,
+) -> tuple:
+    """Returns (jobs_list, was_rate_limited)."""
     stats = ATS_STATS["Ashby"]
-    stats["boards_total"] += 1
+    if not is_retry_pass:
+        stats["boards_total"] += 1
     url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
+    retries = 4 if is_retry_pass else MAX_RETRIES
 
     async with sem:
+        if ASHBY_REQ_DELAY_SECS > 0:
+            await asyncio.sleep(ASHBY_REQ_DELAY_SECS)
         try:
-            res = await _request_with_retry(client, "GET", url, headers=HEADERS)
+            res = await _request_with_retry(client, "GET", url, headers=HEADERS, retries=retries)
             if res.status_code == 404:
                 stats["boards_404"] += 1
-                return []
+                return [], False
             if res.status_code == 429:
-                stats["boards_429"] += 1
-                logger.warning(f"ashby:{slug} rate-limited (429)")
-                return []
+                if is_retry_pass:
+                    stats["boards_429"] += 1
+                return [], True
             if res.status_code != 200:
                 stats["boards_error"] += 1
-                logger.warning(f"ashby:{slug} HTTP {res.status_code}")
-                return []
+                return [], False
             data = res.json()
         except Exception as e:
             stats["boards_error"] += 1
             logger.warning(f"ashby:{slug} failed: {e}")
-            return []
+            return [], False
 
     raw_jobs = (data.get("jobs") if isinstance(data, dict) else None) or []
     stats["boards_ok"] += 1
     if not raw_jobs:
         stats["boards_empty"] += 1
-        return []
+        return [], False
 
     stats["raw_postings"] += len(raw_jobs)
     jobs = []
@@ -2497,8 +2523,11 @@ async def fetch_ashby(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
             continue
         is_fresh, pub_date = validate_date_within_window(j.get("publishedAt") or j.get("updatedAt"))
         if not is_fresh:
-            stats["rejected_date"] += 1
-            continue
+            if ASHBY_TREAT_OPEN_AS_FRESH:
+                pub_date = NOW_UTC.isoformat()
+            else:
+                stats["rejected_date"] += 1
+                continue
 
         raw_locs = []
         loc = j.get("location")
@@ -2536,7 +2565,7 @@ async def fetch_ashby(client: httpx.AsyncClient, slug: str, sem: asyncio.Semapho
         stats["kept_records"] += len(built)
         jobs.extend(built)
 
-    return jobs
+    return jobs, False
 
 
 async def _fetch_smartrecruiters_detail(client: httpx.AsyncClient, slug: str, posting_id: str) -> str:
@@ -2610,12 +2639,10 @@ async def fetch_smartrecruiters(
                 if res.status_code == 429:
                     if page_idx == 0:
                         stats["boards_429"] += 1
-                    logger.warning(f"smartrecruiters:{slug} rate-limited (429) at offset {offset}")
                     break
                 if res.status_code != 200:
                     if page_idx == 0:
                         stats["boards_error"] += 1
-                    logger.warning(f"smartrecruiters:{slug} HTTP {res.status_code} at offset {offset}")
                     break
                 data = res.json()
             except Exception as e:
@@ -2729,101 +2756,75 @@ def _location_from_slug(segment: str) -> str:
     return " ".join(parts)
 
 
-async def _fetch_workday_detail(
-    client: httpx.AsyncClient, host: str, tenant: str, site: str, external_path: str
-) -> dict:
-    path_clean = external_path if external_path.startswith("/") else f"/{external_path}"
-    detail_url = f"https://{host}/wday/cxs/{tenant}/{site}{path_clean}"
-    out = {"locations": [], "department": None, "description": ""}
-    try:
-        res = await _request_with_retry(client, "GET", detail_url, headers=HEADERS, retries=2)
-        if res.status_code != 200:
-            ATS_STATS["Workday"]["detail_fail"] += 1
-            return out
-        data = res.json()
-    except Exception:
-        ATS_STATS["Workday"]["detail_fail"] += 1
-        return out
-
-    ATS_STATS["Workday"]["detail_ok"] += 1
-    info = data.get("jobPostingInfo", data) if isinstance(data, dict) else {}
-
-    for key in ("location", "primaryLocation", "locationsText"):
-        val = info.get(key)
-        if isinstance(val, str) and val.strip():
-            out["locations"].append(val.strip())
-            break
-    for key in ("additionalLocationsText", "additionalLocations", "additional_locations"):
-        val = info.get(key)
-        if isinstance(val, list):
-            out["locations"].extend([str(v).strip() for v in val if v])
-        elif isinstance(val, str) and val.strip():
-            out["locations"].append(val.strip())
-
-    for key in ("jobFamilyGroup", "department", "team", "supervisoryOrganization"):
-        val = info.get(key)
-        if isinstance(val, str) and val.strip():
-            out["department"] = val.strip()
-            break
-        if isinstance(val, dict) and val.get("descriptor"):
-            out["department"] = str(val["descriptor"]).strip()
-            break
-
-    for key in ("jobDescription", "description", "jobDescriptionHtml"):
-        val = info.get(key)
-        if isinstance(val, str) and val.strip():
-            out["description"] = val
-            break
-
-    return out
+def _workday_headers(host: str, site: str, is_post: bool = False) -> dict:
+    h = {
+        **HEADERS,
+        "Origin": f"https://{host}",
+        "Referer": f"https://{host}/{site}",
+    }
+    if is_post:
+        h["Content-Type"] = "application/json"
+    return h
 
 
-async def fetch_workday(
+async def fetch_workday_list(
     client: httpx.AsyncClient,
     target: str,
     list_sem: asyncio.Semaphore,
-    detail_sem: asyncio.Semaphore,
-) -> list:
+    is_retry_pass: bool = False,
+) -> tuple:
+    """
+    Phase 1: list pagination ONLY (no detail GETs competing for Workday WAF quota).
+    Returns (candidates_list, was_rate_limited).
+    """
     stats = ATS_STATS["Workday"]
-    stats["boards_total"] += 1
+    if not is_retry_pass:
+        stats["boards_total"] += 1
     parts = target.split("/", 1)
     if len(parts) != 2:
         stats["boards_error"] += 1
-        return []
+        return [], False
     host, site = parts[0], parts[1]
     tenant = host.split(".")[0]
     comp_name = tenant.replace("-", " ").title()
 
     cxs_url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
-    post_headers = {**HEADERS, "Content-Type": "application/json"}
+    post_headers = _workday_headers(host, site, is_post=True)
 
     candidates = []
     seen_paths = set()
     limit = 20
     offset = 0
-    max_pages = 100  # safety cap: 2,000 postings per company
+    max_pages = 100  # 2,000 raw postings/company
     total = 0
     got_ok = False
     raw_count = 0
+    page_delay = WORKDAY_PAGE_DELAY_SECS * (2.5 if is_retry_pass else 1.0)
+    retries = 4 if is_retry_pass else MAX_RETRIES
 
     async with list_sem:
         for page_idx in range(max_pages):
+            if page_delay > 0 and page_idx > 0:
+                await asyncio.sleep(page_delay)
             payload = {"appliedFacets": {}, "limit": limit, "offset": offset, "searchText": ""}
             try:
-                res = await _request_with_retry(client, "POST", cxs_url, headers=post_headers, json=payload)
+                res = await _request_with_retry(
+                    client, "POST", cxs_url, headers=post_headers, json=payload, retries=retries
+                )
                 if res.status_code == 404:
                     if page_idx == 0:
                         stats["boards_404"] += 1
                     break
                 if res.status_code == 429:
                     if page_idx == 0:
-                        stats["boards_429"] += 1
-                    logger.warning(f"workday:{target} rate-limited (429) at offset {offset}")
+                        if is_retry_pass:
+                            stats["boards_429"] += 1
+                        return [], True
+                    logger.warning(f"workday:{target} hit 429 mid-pagination at offset {offset} (kept {raw_count} raw)")
                     break
                 if res.status_code != 200:
                     if page_idx == 0:
                         stats["boards_error"] += 1
-                    logger.warning(f"workday:{target} HTTP {res.status_code} at offset {offset}")
                     break
                 data = res.json()
             except Exception as e:
@@ -2837,7 +2838,6 @@ async def fetch_workday(
             if not postings:
                 break
 
-            # Workday CXS returns accurate `total` ONLY on offset 0 (often 0 on page 2+)
             if page_idx == 0:
                 total = int(data.get("total") or 0)
 
@@ -2883,6 +2883,7 @@ async def fetch_workday(
                         loc_text = _location_from_slug(slug_match.group(1))
 
                 candidates.append({
+                    "host": host, "tenant": tenant, "site": site, "comp_name": comp_name,
                     "title": title, "category": category, "pub_date": pub_date,
                     "external_path": external_path, "apply_url": apply_url,
                     "external_id": str(external_id), "loc_text": loc_text,
@@ -2895,20 +2896,80 @@ async def fetch_workday(
                 break
 
     if not got_ok:
-        return []
+        return [], False
     stats["boards_ok"] += 1
     if raw_count == 0:
         stats["boards_empty"] += 1
-        return []
+        return [], False
 
     stats["raw_postings"] += raw_count
+    return candidates, False
+
+
+async def _fetch_workday_detail(client: httpx.AsyncClient, c: dict) -> dict:
+    path_clean = c["external_path"] if c["external_path"].startswith("/") else f"/{c['external_path']}"
+    detail_url = f"https://{c['host']}/wday/cxs/{c['tenant']}/{c['site']}{path_clean}"
+    out = {"locations": [], "department": None, "description": ""}
+    try:
+        res = await _request_with_retry(
+            client, "GET", detail_url,
+            headers=_workday_headers(c["host"], c["site"], is_post=False),
+            retries=3,
+        )
+        if res.status_code != 200:
+            ATS_STATS["Workday"]["detail_fail"] += 1
+            return out
+        data = res.json()
+    except Exception:
+        ATS_STATS["Workday"]["detail_fail"] += 1
+        return out
+
+    ATS_STATS["Workday"]["detail_ok"] += 1
+    info = data.get("jobPostingInfo", data) if isinstance(data, dict) else {}
+
+    for key in ("location", "primaryLocation", "locationsText"):
+        val = info.get(key)
+        if isinstance(val, str) and val.strip():
+            out["locations"].append(val.strip())
+            break
+    for key in ("additionalLocationsText", "additionalLocations", "additional_locations"):
+        val = info.get(key)
+        if isinstance(val, list):
+            out["locations"].extend([str(v).strip() for v in val if v])
+        elif isinstance(val, str) and val.strip():
+            out["locations"].append(val.strip())
+
+    for key in ("jobFamilyGroup", "department", "team", "supervisoryOrganization"):
+        val = info.get(key)
+        if isinstance(val, str) and val.strip():
+            out["department"] = val.strip()
+            break
+        if isinstance(val, dict) and val.get("descriptor"):
+            out["department"] = str(val["descriptor"]).strip()
+            break
+
+    for key in ("jobDescription", "description", "jobDescriptionHtml"):
+        val = info.get(key)
+        if isinstance(val, str) and val.strip():
+            out["description"] = val
+            break
+
+    return out
+
+
+async def enrich_workday_candidates(client: httpx.AsyncClient, candidates: list) -> list:
     if not candidates:
         return []
+    stats = ATS_STATS["Workday"]
 
     if WORKDAY_FETCH_DETAILS:
+        detail_sem = asyncio.Semaphore(WORKDAY_DETAIL_CONCURRENCY)
+
         async def _enrich(c):
             async with detail_sem:
-                detail = await _fetch_workday_detail(client, host, tenant, site, c["external_path"])
+                if WORKDAY_DETAIL_DELAY_SECS > 0:
+                    await asyncio.sleep(WORKDAY_DETAIL_DELAY_SECS)
+                detail = await _fetch_workday_detail(client, c)
             return c, detail
 
         enriched = await asyncio.gather(*(_enrich(c) for c in candidates), return_exceptions=True)
@@ -2929,7 +2990,7 @@ async def fetch_workday(
         content_text = strip_html(detail["description"]) if detail["description"] else ""
 
         built = build_job_records(
-            company_name=comp_name, title=c["title"], role_category=c["category"],
+            company_name=c["comp_name"], title=c["title"], role_category=c["category"],
             ats_source="Workday", external_id=c["external_id"], apply_url=c["apply_url"],
             published_at=c["pub_date"], raw_locations=raw_locs,
             content_text=content_text, department=detail["department"] or "",
@@ -2968,7 +3029,6 @@ def clean_slug_candidates(raw_name: str) -> list:
     unescaped = html_lib.unescape(raw_name)
     cleaned = RE_LEGAL_SUFFIXES.sub("", unescaped)
     cleaned = re.sub(r"[^a-zA-Z0-9\s-]", "", cleaned).strip().lower()
-    # Reject names that had non-ASCII characters (prevents 400 Bad Request slugs)
     if not cleaned or not cleaned.isascii():
         return []
     slug_dash = re.sub(r"[\s_]+", "-", cleaned).strip("-")
@@ -3018,7 +3078,6 @@ def _extract_ats_links(text: str, discovered: dict) -> int:
 
 def _board_has_jobs(ats: str, res: httpx.Response) -> bool:
     if ats == "greenhouse":
-        # Tiny metadata endpoint (/v1/boards/{slug}) returns 200 only for real boards
         return True
     try:
         data = res.json()
@@ -3034,11 +3093,6 @@ def _board_has_jobs(ats: str, res: httpx.Response) -> bool:
 
 
 async def verify_board_fast(client: httpx.AsyncClient, ats: str, slug: str) -> str:
-    """
-    Fast, single-shot probe (no EU double-check, no retry sleeps).
-    Uses Greenhouse's tiny /v1/boards/{slug} endpoint (~200 bytes) instead of
-    downloading the full /jobs JSON twice.
-    """
     url_map = {
         "greenhouse": f"https://boards-api.greenhouse.io/v1/boards/{slug}",
         "lever": f"https://api.lever.co/v0/postings/{slug}?limit=1",
@@ -3109,7 +3163,6 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
         except Exception as e:
             logger.warning(f"Could not load {COMPANIES_JSON_FILE}: {e}")
 
-    # Build deduplicated slug list: primary (dash) slugs FIRST, alternate (no-sep) SECOND
     primary_slugs = []
     alt_slugs = []
     seen_slugs = set()
@@ -3213,7 +3266,6 @@ async def main():
         ats: asyncio.Semaphore(conc)
         for ats, conc in ATS_LIST_CONCURRENCY.items()
     }
-    workday_detail_sem = asyncio.Semaphore(WORKDAY_DETAIL_CONCURRENCY)
     sr_detail_sem = asyncio.Semaphore(SMARTRECRUITERS_DETAIL_CONCURRENCY)
 
     async with httpx.AsyncClient(verify=False, follow_redirects=True, limits=limits, timeout=HTTP_TIMEOUT) as client:
@@ -3225,26 +3277,108 @@ async def main():
             logger.info(f"  • {ats_name.title():<18}: {len(s_set):>4} boards")
 
         harvest_start = time.monotonic()
-        tasks = []
-        for slug in targets["greenhouse"]:
-            tasks.append(fetch_greenhouse(client, slug, ats_sems["greenhouse"]))
-        for slug in targets["lever"]:
-            tasks.append(fetch_lever(client, slug, ats_sems["lever"]))
-        for slug in targets["ashby"]:
-            tasks.append(fetch_ashby(client, slug, ats_sems["ashby"]))
-        for slug in targets["smartrecruiters"]:
-            tasks.append(fetch_smartrecruiters(client, slug, ats_sems["smartrecruiters"], sr_detail_sem))
-        for w_target in targets["workday"]:
-            tasks.append(fetch_workday(client, w_target, ats_sems["workday"], workday_detail_sem))
+        ashby_slugs = list(targets["ashby"])
+        workday_targets = list(targets["workday"])
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Pass 1: Greenhouse, Lever, SmartRecruiters + gentle Ashby + Workday LIST ONLY
+        std_tasks = []
+        for slug in targets["greenhouse"]:
+            std_tasks.append(fetch_greenhouse(client, slug, ats_sems["greenhouse"]))
+        for slug in targets["lever"]:
+            std_tasks.append(fetch_lever(client, slug, ats_sems["lever"]))
+        for slug in targets["smartrecruiters"]:
+            std_tasks.append(fetch_smartrecruiters(client, slug, ats_sems["smartrecruiters"], sr_detail_sem))
+
+        ashby_tasks = [fetch_ashby(client, slug, ats_sems["ashby"]) for slug in ashby_slugs]
+        wd_tasks = [fetch_workday_list(client, wt, ats_sems["workday"]) for wt in workday_targets]
+
+        std_results, ashby_results, wd_results = await asyncio.gather(
+            asyncio.gather(*std_tasks, return_exceptions=True),
+            asyncio.gather(*ashby_tasks, return_exceptions=True),
+            asyncio.gather(*wd_tasks, return_exceptions=True),
+        )
+
+        all_batches = list(std_results)
+        ashby_retry_slugs = []
+        for slug, res in zip(ashby_slugs, ashby_results):
+            if isinstance(res, Exception):
+                logger.error(f"ashby:{slug} unhandled exception: {res}")
+                continue
+            jobs, was_429 = res
+            if was_429:
+                ashby_retry_slugs.append(slug)
+            elif jobs:
+                all_batches.append(jobs)
+
+        wd_candidates = []
+        wd_retry_targets = []
+        for wt, res in zip(workday_targets, wd_results):
+            if isinstance(res, Exception):
+                logger.error(f"workday:{wt} unhandled exception: {res}")
+                continue
+            cands, was_429 = res
+            if was_429:
+                wd_retry_targets.append(wt)
+            elif cands:
+                wd_candidates.extend(cands)
+
+        # Pass 2: Cooldown retry for any Ashby / Workday boards that hit 429
+        if ashby_retry_slugs or wd_retry_targets:
+            logger.info(
+                f"Pass 2 cooldown ({RETRY_PASS_COOLDOWN_SECS}s) for "
+                f"{len(ashby_retry_slugs)} Ashby + {len(wd_retry_targets)} Workday rate-limited boards..."
+            )
+            await asyncio.sleep(RETRY_PASS_COOLDOWN_SECS)
+            ashby_retry_sem = asyncio.Semaphore(RETRY_PASS_CONCURRENCY)
+            wd_retry_sem = asyncio.Semaphore(RETRY_PASS_CONCURRENCY)
+
+            ashby_r2, wd_r2 = await asyncio.gather(
+                asyncio.gather(
+                    *(fetch_ashby(client, s, ashby_retry_sem, is_retry_pass=True) for s in ashby_retry_slugs),
+                    return_exceptions=True,
+                ),
+                asyncio.gather(
+                    *(fetch_workday_list(client, wt, wd_retry_sem, is_retry_pass=True) for wt in wd_retry_targets),
+                    return_exceptions=True,
+                ),
+            )
+            ashby_recovered = 0
+            for res in ashby_r2:
+                if not isinstance(res, Exception):
+                    jobs, was_429 = res
+                    if not was_429:
+                        ashby_recovered += 1
+                    if jobs:
+                        all_batches.append(jobs)
+            wd_recovered = 0
+            for res in wd_r2:
+                if not isinstance(res, Exception):
+                    cands, was_429 = res
+                    if not was_429:
+                        wd_recovered += 1
+                    if cands:
+                        wd_candidates.extend(cands)
+            logger.info(
+                f"Pass 2 recovered: {ashby_recovered}/{len(ashby_retry_slugs)} Ashby, "
+                f"{wd_recovered}/{len(wd_retry_targets)} Workday boards"
+            )
+
+        # Phase 2 for Workday: fetch details ONLY after all list pagination finished
+        if wd_candidates:
+            logger.info(
+                f"Enriching {len(wd_candidates):,} Workday tech jobs "
+                f"(details={'on' if WORKDAY_FETCH_DETAILS else 'off'}, concurrency={WORKDAY_DETAIL_CONCURRENCY})..."
+            )
+            wd_jobs = await enrich_workday_candidates(client, wd_candidates)
+            all_batches.append(wd_jobs)
+
         logger.info(f"Harvest finished in {time.monotonic() - harvest_start:.1f}s")
 
     seen_ids = set()
     clean_jobs = []
     task_exceptions = 0
 
-    for batch in results:
+    for batch in all_batches:
         if isinstance(batch, Exception):
             task_exceptions += 1
             logger.error(f"Unhandled fetcher exception: {batch}")
