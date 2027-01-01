@@ -13,7 +13,7 @@ concurrency:
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
 
     steps:
       - name: "Check out repository code"
@@ -32,15 +32,27 @@ jobs:
             pip install -r requirements.txt
           fi
 
+      - name: "Restore/Save Discovered Boards Cache"
+        uses: actions/cache@v4
+        with:
+          path: discovered_boards_cache.json
+          key: discovered-boards-${{ github.run_id }}
+          restore-keys: |
+            discovered-boards-
+
       - name: "1. Run Scraper and Neon DB Swap"
-        timeout-minutes: 35
+        timeout-minutes: 30
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PYTHONUNBUFFERED: "1"
           MAX_JOB_AGE_DAYS: "30"
-          MIN_JOBS_TO_SWAP: "3000"
+          MIN_JOBS_TO_SWAP: "5000"
+          PROBE_MAX_SECONDS: "180"
+          WORKDAY_MAX_SECONDS: "300"
+          WORKDAY_DETAIL_MAX_SECONDS: "180"
+          WORKDAY_MAX_PAGES: "50"
           LEVER_TREAT_OPEN_AS_FRESH: "true"
-          ASHBY_TREAT_OPEN_AS_FRESH: "true"
+          ASHBY_TREAT_OPEN_AS_FRESH: "true"   # set "false" for strict 30-day Ashby cutoff
           WORKDAY_FETCH_DETAILS: "true"
           SMARTRECRUITERS_FETCH_DETAILS: "true"
         run: python main.py

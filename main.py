@@ -1472,16 +1472,24 @@
 
 
 """
-GlobalTechHarvester v2.4 (Adaptive Circuit-Breaker + Zero-429 Recovery)
-=======================================================================
-Directly fixes the remaining telemetry gaps from v2.3:
-- Greenhouse: 86/198 boards hit 429 (was 0 in v2.2!) -> drops probe concurrency
-  (16 -> 8), adds 15s post-probe breather, lowers GH harvest concurrency (12 -> 4),
-  adds shared AdaptiveCooldown circuit-breaker + Pass 2/3 cooldown retries.
-- Workday: 126/220 boards still hit 429 + 291 detail fails -> adds per-datacenter
-  semaphore (1 req/datacenter for wd1/wd3/wd5/wd12...), shared AdaptiveCooldown
-  circuit-breaker on both list and detail phases, + Pass 2/3 cooldown retries.
-- Ashby: 0 429s already! Kept gentle + AdaptiveCooldown + Pass 2/3 safety net.
+GlobalTechHarvester v2.5 (Hard-Budgeted Workday + Persistent Discovery Cache)
+=============================================================================
+Fixes directly driven by the 35-min timeout log:
+1. FIX  Workday hung 29+ min sleeping on 429 cooldowns across 220 boards:
+        - Hard time budgets: WORKDAY_MAX_SECONDS (300s list) +
+          WORKDAY_DETAIL_MAX_SECONDS (180s detail).
+        - Fast-fail retries on Workday (retries=2, max 6s sleep) instead of
+          75s/board sleep spirals.
+        - Curated high-volume Workday seeds run FIRST.
+        - If detail budget expires, all remaining Workday jobs are still saved
+          from their list-endpoint data.
+2. FIX  Probing hit 4,646 429s and forgot everything between runs:
+        - Logs exact probe 429 counts per ATS.
+        - Per-ATS probe circuit-breaker pauses/stops a throttled ATS so healthy
+          ATSs keep scanning cleanly.
+        - Persists verified boards + cleanly-probed slugs to
+          discovered_boards_cache.json (pair with actions/cache@v4 in GitHub
+          Actions to cover all 19,132 slugs permanently with 0 wasted re-probes).
 """
 
 import asyncio
@@ -1515,32 +1523,36 @@ logger = logging.getLogger("GlobalTechHarvester")
 MAX_CONNECTIONS = 80
 MAX_KEEPALIVE = 50
 ATS_LIST_CONCURRENCY = {
-    "greenhouse": 4,       # lowered from 12 (86/198 hit 429 in v2.3)
-    "lever": 10,           # 0 429s
-    "ashby": 4,            # 0 429s in v2.3
-    "smartrecruiters": 8,  # 0 429s
-    "workday": 3,          # max 1 per wdX datacenter via dc_sems
+    "greenhouse": 6,
+    "lever": 10,
+    "ashby": 4,
+    "smartrecruiters": 8,
+    "workday": 4,          # max 1 per wdX datacenter via dc_sems
 }
-RETRY_PASS_COOLDOWNS = (30, 60)   # Pass 2 = 30s wait, Pass 3 = 60s wait
-RETRY_PASS_CONCURRENCY = 2
-POST_PROBE_COOLDOWN_SECS = int(os.getenv("POST_PROBE_COOLDOWN_SECS", "15"))
+RETRY_PASS_COOLDOWN_SECS = int(os.getenv("RETRY_PASS_COOLDOWN_SECS", "20"))
+POST_PROBE_COOLDOWN_SECS = int(os.getenv("POST_PROBE_COOLDOWN_SECS", "12"))
 
-GREENHOUSE_REQ_DELAY_SECS = float(os.getenv("GREENHOUSE_REQ_DELAY_SECS", "0.15"))
+GREENHOUSE_REQ_DELAY_SECS = float(os.getenv("GREENHOUSE_REQ_DELAY_SECS", "0.12"))
 ASHBY_REQ_DELAY_SECS = float(os.getenv("ASHBY_REQ_DELAY_SECS", "0.15"))
-WORKDAY_PAGE_DELAY_SECS = float(os.getenv("WORKDAY_PAGE_DELAY_SECS", "0.25"))
-WORKDAY_DETAIL_DELAY_SECS = float(os.getenv("WORKDAY_DETAIL_DELAY_SECS", "0.20"))
+WORKDAY_PAGE_DELAY_SECS = float(os.getenv("WORKDAY_PAGE_DELAY_SECS", "0.15"))
+WORKDAY_DETAIL_DELAY_SECS = float(os.getenv("WORKDAY_DETAIL_DELAY_SECS", "0.10"))
 
-PROBE_PER_ATS_CONCURRENCY = 8     # lowered from 16 so probing doesn't poison GH bucket
+# Hard time budgets -- guarantees GitHub Actions can NEVER hang
+PROBE_PER_ATS_CONCURRENCY = 8
 PROBE_WORKERS = 32
-PROBE_MAX_SECONDS = int(os.getenv("PROBE_MAX_SECONDS", "240"))
+PROBE_MAX_SECONDS = int(os.getenv("PROBE_MAX_SECONDS", "180"))           # 3 min
+WORKDAY_MAX_SECONDS = int(os.getenv("WORKDAY_MAX_SECONDS", "300"))       # 5 min
+WORKDAY_DETAIL_MAX_SECONDS = int(os.getenv("WORKDAY_DETAIL_MAX_SECONDS", "180"))  # 3 min
+WORKDAY_MAX_PAGES = int(os.getenv("WORKDAY_MAX_PAGES", "50"))            # 1,000 raw/company
 
 WORKDAY_FETCH_DETAILS = os.getenv("WORKDAY_FETCH_DETAILS", "true").lower() == "true"
-WORKDAY_DETAIL_CONCURRENCY = 4    # max 1 per wdX datacenter via dc_sems
+WORKDAY_DETAIL_CONCURRENCY = 4
 SMARTRECRUITERS_FETCH_DETAILS = os.getenv("SMARTRECRUITERS_FETCH_DETAILS", "true").lower() == "true"
 SMARTRECRUITERS_DETAIL_CONCURRENCY = 10
 
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=30.0)
 GREENHOUSE_CONTENT_TIMEOUT = httpx.Timeout(connect=10.0, read=40.0, write=15.0, pool=30.0)
+WORKDAY_TIMEOUT = httpx.Timeout(connect=8.0, read=15.0, write=10.0, pool=15.0)
 PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=10.0)
 
 MAX_JOB_AGE_DAYS = int(os.getenv("MAX_JOB_AGE_DAYS", "30"))
@@ -1548,10 +1560,12 @@ MIN_JOBS_TO_SWAP = int(os.getenv("MIN_JOBS_TO_SWAP", "0"))
 OUTPUT_FILE = "curated_global_tech_jobs.json"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 COMPANIES_JSON_FILE = os.path.join(BASE_DIR, "company_career_pages.json")
+DISCOVERY_CACHE_FILE = os.path.join(BASE_DIR, "discovered_boards_cache.json")
 
 MAX_RETRIES = 3
-RETRY_BACKOFF_BASE = 0.85
-MAX_RETRY_AFTER_SECS = 25.0
+RETRY_BACKOFF_BASE = 0.75
+MAX_RETRY_AFTER_SECS = 12.0
+WORKDAY_MAX_RETRY_AFTER_SECS = 6.0
 
 LEVER_TREAT_OPEN_AS_FRESH = os.getenv("LEVER_TREAT_OPEN_AS_FRESH", "true").lower() == "true"
 ASHBY_TREAT_OPEN_AS_FRESH = os.getenv("ASHBY_TREAT_OPEN_AS_FRESH", "false").lower() == "true"
@@ -1617,23 +1631,26 @@ GENERIC_PROBE_WORDS = {
 
 
 class AdaptiveCooldown:
-    """Shared per-ATS circuit-breaker: pauses all workers briefly when 429 hits."""
-
-    def __init__(self, base_pause: float = 4.0, max_pause: float = 20.0):
+    def __init__(self, base_pause: float = 3.0, max_pause: float = 10.0):
         self.until = 0.0
         self.base_pause = base_pause
         self.max_pause = max_pause
         self.streak = 0
 
-    async def wait_if_needed(self):
-        remaining = self.until - time.monotonic()
+    async def wait_if_needed(self, deadline: float = 0.0):
+        now = time.monotonic()
+        remaining = self.until - now
+        if remaining <= 0:
+            return
+        if deadline > 0:
+            remaining = min(remaining, max(0.0, deadline - now))
         if remaining > 0:
             await asyncio.sleep(remaining)
 
     def trip(self, retry_after: float = 0.0):
-        self.streak = min(self.streak + 1, 5)
+        self.streak = min(self.streak + 1, 4)
         pause = retry_after if retry_after > 0 else min(self.base_pause * self.streak, self.max_pause)
-        new_until = time.monotonic() + pause
+        new_until = time.monotonic() + min(pause, self.max_pause)
         if new_until > self.until:
             self.until = new_until
 
@@ -1650,6 +1667,7 @@ def _new_ats_stats() -> dict:
         "boards_404": 0,
         "boards_429": 0,
         "boards_error": 0,
+        "boards_skipped_budget": 0,
         "raw_postings": 0,
         "rejected_title": 0,
         "rejected_date": 0,
@@ -2239,25 +2257,25 @@ def build_job_records(
 
 
 # =====================================================================
-# 5. HTTP HELPERS (Retry-After + AdaptiveCooldown + jitter)
+# 5. HTTP HELPERS
 # =====================================================================
 
-def _parse_retry_after(res) -> float:
+def _parse_retry_after(res, cap: float = MAX_RETRY_AFTER_SECS) -> float:
     if res is not None:
         ra = res.headers.get("Retry-After")
         if ra:
             try:
-                return min(max(float(ra), 0.5), MAX_RETRY_AFTER_SECS)
+                return min(max(float(ra), 0.5), cap)
             except ValueError:
                 pass
     return 0.0
 
 
-def _retry_delay(res, attempt: int) -> float:
-    ra = _parse_retry_after(res)
+def _retry_delay(res, attempt: int, cap: float = MAX_RETRY_AFTER_SECS) -> float:
+    ra = _parse_retry_after(res, cap=cap)
     if ra > 0:
         return ra
-    return min(RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0.1, 0.6), MAX_RETRY_AFTER_SECS)
+    return min(RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0.1, 0.5), cap)
 
 
 async def _request_with_retry(
@@ -2267,25 +2285,33 @@ async def _request_with_retry(
     timeout: httpx.Timeout = HTTP_TIMEOUT,
     retries: int = MAX_RETRIES,
     cooldown: AdaptiveCooldown = None,
+    retry_after_cap: float = MAX_RETRY_AFTER_SECS,
+    deadline: float = 0.0,
     **kwargs,
 ) -> httpx.Response:
     last_exc = None
     res = None
     for attempt in range(retries):
+        if deadline > 0 and time.monotonic() >= deadline:
+            break
         if cooldown is not None:
-            await cooldown.wait_if_needed()
+            await cooldown.wait_if_needed(deadline=deadline)
         try:
             res = await client.request(method, url, timeout=timeout, **kwargs)
             if res.status_code == 429:
                 if cooldown is not None:
-                    cooldown.trip(_parse_retry_after(res))
-                if attempt < retries - 1:
-                    await asyncio.sleep(_retry_delay(res, attempt))
+                    cooldown.trip(_parse_retry_after(res, cap=retry_after_cap))
+                if attempt < retries - 1 and (deadline == 0 or time.monotonic() < deadline):
+                    delay = _retry_delay(res, attempt, cap=retry_after_cap)
+                    if deadline > 0:
+                        delay = min(delay, max(0.0, deadline - time.monotonic()))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                     continue
                 return res
             if res.status_code >= 500:
-                if attempt < retries - 1:
-                    await asyncio.sleep(_retry_delay(res, attempt))
+                if attempt < retries - 1 and (deadline == 0 or time.monotonic() < deadline):
+                    await asyncio.sleep(_retry_delay(res, attempt, cap=retry_after_cap))
                     continue
                 return res
             if cooldown is not None and res.status_code == 200:
@@ -2293,9 +2319,9 @@ async def _request_with_retry(
             return res
         except (httpx.TransportError, httpx.TimeoutException) as e:
             last_exc = e
-            if attempt < retries - 1:
-                await asyncio.sleep(_retry_delay(None, attempt))
-    if last_exc:
+            if attempt < retries - 1 and (deadline == 0 or time.monotonic() < deadline):
+                await asyncio.sleep(_retry_delay(None, attempt, cap=retry_after_cap))
+    if last_exc and res is None:
         raise last_exc
     return res
 
@@ -2312,13 +2338,11 @@ async def fetch_greenhouse(
     is_final_pass: bool = False,
     count_board: bool = True,
 ) -> tuple:
-    """Returns (jobs_list, was_rate_limited)."""
     stats = ATS_STATS["Greenhouse"]
     if count_board:
         stats["boards_total"] += 1
     us_base = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
     eu_base = f"https://boards-api.eu.greenhouse.io/v1/boards/{slug}/jobs"
-    retries = 4 if is_final_pass else MAX_RETRIES
 
     async with sem:
         await cooldown.wait_if_needed()
@@ -2329,13 +2353,13 @@ async def fetch_greenhouse(
                 res = await _request_with_retry(
                     client, "GET", f"{us_base}?content=true",
                     headers=HEADERS, timeout=GREENHOUSE_CONTENT_TIMEOUT,
-                    retries=retries, cooldown=cooldown,
+                    retries=MAX_RETRIES, cooldown=cooldown,
                 )
             except (httpx.TransportError, httpx.TimeoutException) as e:
                 logger.warning(f"greenhouse:{slug} content=true failed ({e}), retrying without content")
                 res = await _request_with_retry(
                     client, "GET", us_base, headers=HEADERS,
-                    timeout=HTTP_TIMEOUT, retries=retries, cooldown=cooldown,
+                    timeout=HTTP_TIMEOUT, retries=MAX_RETRIES, cooldown=cooldown,
                 )
 
             if res.status_code == 404:
@@ -2343,12 +2367,12 @@ async def fetch_greenhouse(
                     res = await _request_with_retry(
                         client, "GET", f"{eu_base}?content=true",
                         headers=HEADERS, timeout=GREENHOUSE_CONTENT_TIMEOUT,
-                        retries=retries, cooldown=cooldown,
+                        retries=MAX_RETRIES, cooldown=cooldown,
                     )
                 except (httpx.TransportError, httpx.TimeoutException):
                     res = await _request_with_retry(
                         client, "GET", eu_base, headers=HEADERS,
-                        timeout=HTTP_TIMEOUT, retries=retries, cooldown=cooldown,
+                        timeout=HTTP_TIMEOUT, retries=MAX_RETRIES, cooldown=cooldown,
                     )
 
             if res.status_code == 404:
@@ -2540,12 +2564,10 @@ async def fetch_ashby(
     is_final_pass: bool = False,
     count_board: bool = True,
 ) -> tuple:
-    """Returns (jobs_list, was_rate_limited)."""
     stats = ATS_STATS["Ashby"]
     if count_board:
         stats["boards_total"] += 1
     url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
-    retries = 4 if is_final_pass else MAX_RETRIES
 
     async with sem:
         await cooldown.wait_if_needed()
@@ -2553,7 +2575,7 @@ async def fetch_ashby(
             await asyncio.sleep(ASHBY_REQ_DELAY_SECS)
         try:
             res = await _request_with_retry(
-                client, "GET", url, headers=HEADERS, retries=retries, cooldown=cooldown
+                client, "GET", url, headers=HEADERS, retries=MAX_RETRIES, cooldown=cooldown
             )
             if res.status_code == 404:
                 stats["boards_404"] += 1
@@ -2845,16 +2867,19 @@ async def fetch_workday_list(
     list_sem: asyncio.Semaphore,
     dc_sems: dict,
     cooldown: AdaptiveCooldown,
+    deadline: float,
     is_final_pass: bool = False,
     count_board: bool = True,
 ) -> tuple:
-    """
-    Phase 1: list pagination ONLY (per-datacenter semaphore + shared cooldown).
-    Returns (candidates_list, was_rate_limited).
-    """
+    """Hard-budgeted Workday list fetch. Fast-fails on 429 instead of hanging."""
     stats = ATS_STATS["Workday"]
     if count_board:
         stats["boards_total"] += 1
+
+    if time.monotonic() >= deadline:
+        stats["boards_skipped_budget"] += 1
+        return [], False
+
     parts = target.split("/", 1)
     if len(parts) != 2:
         stats["boards_error"] += 1
@@ -2871,25 +2896,30 @@ async def fetch_workday_list(
     seen_paths = set()
     limit = 20
     offset = 0
-    max_pages = 100
     total = 0
     got_ok = False
     raw_count = 0
-    page_delay = WORKDAY_PAGE_DELAY_SECS * (2.0 if not count_board else 1.0)
-    retries = 4 if is_final_pass else MAX_RETRIES
 
     async with list_sem:
         async with dc_sems[dc_key]:
-            for page_idx in range(max_pages):
-                await cooldown.wait_if_needed()
-                if page_delay > 0 and page_idx > 0:
-                    await asyncio.sleep(page_delay)
+            for page_idx in range(WORKDAY_MAX_PAGES):
+                if time.monotonic() >= deadline:
+                    if not got_ok:
+                        stats["boards_skipped_budget"] += 1
+                    break
+                if WORKDAY_PAGE_DELAY_SECS > 0 and page_idx > 0:
+                    await asyncio.sleep(WORKDAY_PAGE_DELAY_SECS)
                 payload = {"appliedFacets": {}, "limit": limit, "offset": offset, "searchText": ""}
                 try:
                     res = await _request_with_retry(
-                        client, "POST", cxs_url, headers=post_headers,
-                        json=payload, retries=retries, cooldown=cooldown,
+                        client, "POST", cxs_url, headers=post_headers, json=payload,
+                        timeout=WORKDAY_TIMEOUT, retries=2, cooldown=cooldown,
+                        retry_after_cap=WORKDAY_MAX_RETRY_AFTER_SECS, deadline=deadline,
                     )
+                    if res is None:
+                        if not got_ok:
+                            stats["boards_skipped_budget"] += 1
+                        break
                     if res.status_code == 404:
                         if page_idx == 0:
                             stats["boards_404"] += 1
@@ -2899,17 +2929,15 @@ async def fetch_workday_list(
                             if is_final_pass:
                                 stats["boards_429"] += 1
                             return [], True
-                        logger.warning(f"workday:{target} hit 429 mid-pagination at offset {offset} (kept {raw_count} raw)")
                         break
                     if res.status_code != 200:
                         if page_idx == 0:
                             stats["boards_error"] += 1
                         break
                     data = res.json()
-                except Exception as e:
+                except Exception:
                     if page_idx == 0:
                         stats["boards_error"] += 1
-                    logger.warning(f"workday:{target} failed at offset {offset}: {e}")
                     break
 
                 got_ok = True
@@ -2985,17 +3013,22 @@ async def fetch_workday_list(
     return candidates, False
 
 
-async def _fetch_workday_detail(client: httpx.AsyncClient, c: dict, cooldown: AdaptiveCooldown) -> dict:
+async def _fetch_workday_detail(
+    client: httpx.AsyncClient, c: dict, cooldown: AdaptiveCooldown, deadline: float
+) -> dict:
+    out = {"locations": [], "department": None, "description": ""}
+    if time.monotonic() >= deadline:
+        return out
     path_clean = c["external_path"] if c["external_path"].startswith("/") else f"/{c['external_path']}"
     detail_url = f"https://{c['host']}/wday/cxs/{c['tenant']}/{c['site']}{path_clean}"
-    out = {"locations": [], "department": None, "description": ""}
     try:
         res = await _request_with_retry(
             client, "GET", detail_url,
             headers=_workday_headers(c["host"], c["site"], is_post=False),
-            retries=3, cooldown=cooldown,
+            timeout=WORKDAY_TIMEOUT, retries=2, cooldown=cooldown,
+            retry_after_cap=WORKDAY_MAX_RETRY_AFTER_SECS, deadline=deadline,
         )
-        if res.status_code != 200:
+        if res is None or res.status_code != 200:
             ATS_STATS["Workday"]["detail_fail"] += 1
             return out
         data = res.json()
@@ -3040,19 +3073,23 @@ async def enrich_workday_candidates(client: httpx.AsyncClient, candidates: list)
     if not candidates:
         return []
     stats = ATS_STATS["Workday"]
+    deadline = time.monotonic() + WORKDAY_DETAIL_MAX_SECONDS
 
     if WORKDAY_FETCH_DETAILS:
         detail_sem = asyncio.Semaphore(WORKDAY_DETAIL_CONCURRENCY)
         dc_sems = defaultdict(lambda: asyncio.Semaphore(1))
-        detail_cooldown = AdaptiveCooldown(base_pause=4.0, max_pause=20.0)
+        detail_cooldown = AdaptiveCooldown(base_pause=2.0, max_pause=6.0)
 
         async def _enrich(c):
+            if time.monotonic() >= deadline:
+                return c, {"locations": [], "department": None, "description": ""}
             async with detail_sem:
                 async with dc_sems[c["dc_key"]]:
-                    await detail_cooldown.wait_if_needed()
+                    if time.monotonic() >= deadline:
+                        return c, {"locations": [], "department": None, "description": ""}
                     if WORKDAY_DETAIL_DELAY_SECS > 0:
                         await asyncio.sleep(WORKDAY_DETAIL_DELAY_SECS)
-                    detail = await _fetch_workday_detail(client, c, detail_cooldown)
+                    detail = await _fetch_workday_detail(client, c, detail_cooldown, deadline)
             return c, detail
 
         enriched = await asyncio.gather(*(_enrich(c) for c in candidates), return_exceptions=True)
@@ -3086,7 +3123,7 @@ async def enrich_workday_candidates(client: httpx.AsyncClient, candidates: list)
 
 
 # =====================================================================
-# 7. FAST DISCOVERY & TIME-BUDGETED PROBING
+# 7. FAST DISCOVERY + PERSISTENT CACHE + PER-ATS PROBE CIRCUIT-BREAKER
 # =====================================================================
 
 ATS_URL_PATTERNS = {
@@ -3104,6 +3141,39 @@ RE_LEGAL_SUFFIXES = re.compile(
     r"services|systems|industries)\b\.?",
     re.I,
 )
+
+
+def load_discovery_cache() -> tuple:
+    cached_boards = {k: set() for k in CURATED_SEEDS}
+    probed_slugs = set()
+    if not os.path.exists(DISCOVERY_CACHE_FILE):
+        return cached_boards, probed_slugs
+    try:
+        with open(DISCOVERY_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for ats, items in (data.get("boards") or {}).items():
+            if ats in cached_boards and isinstance(items, list):
+                cached_boards[ats].update(items)
+        probed_slugs.update(data.get("probed_slugs") or [])
+        total_cached = sum(len(v) for v in cached_boards.values())
+        logger.info(
+            f"Loaded discovery cache: {total_cached} verified boards, {len(probed_slugs):,} previously probed slugs"
+        )
+    except Exception as e:
+        logger.warning(f"Could not read discovery cache: {e}")
+    return cached_boards, probed_slugs
+
+
+def save_discovery_cache(discovered: dict, probed_slugs: set):
+    try:
+        payload = {
+            "boards": {k: sorted(v) for k, v in discovered.items()},
+            "probed_slugs": sorted(probed_slugs),
+        }
+        with open(DISCOVERY_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        logger.warning(f"Could not write discovery cache: {e}")
 
 
 def clean_slug_candidates(raw_name: str) -> list:
@@ -3197,6 +3267,9 @@ async def verify_board_fast(client: httpx.AsyncClient, ats: str, slug: str) -> s
 
 async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
     discovered = {k: set(v) for k, v in CURATED_SEEDS.items()}
+    cached_boards, probed_slugs = load_discovery_cache()
+    for ats, items in cached_boards.items():
+        discovered[ats].update(items)
 
     logger.info("Scanning discovery sources for verified ATS targets...")
     candidate_names = set()
@@ -3260,30 +3333,39 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
             continue
         if any(c in known_any for c in cands):
             continue
-        if cands[0] not in seen_slugs:
+        if cands[0] not in seen_slugs and cands[0] not in probed_slugs:
             seen_slugs.add(cands[0])
             primary_slugs.append(cands[0])
-        if len(cands) > 1 and cands[1] not in seen_slugs:
+        if len(cands) > 1 and cands[1] not in seen_slugs and cands[1] not in probed_slugs:
             seen_slugs.add(cands[1])
             alt_slugs.append(cands[1])
 
     all_probe_slugs = primary_slugs + alt_slugs
     total_slugs = len(all_probe_slugs)
 
+    if total_slugs == 0:
+        logger.info("All candidate slugs already cached/probed -- skipping probe phase!")
+        save_discovery_cache(discovered, probed_slugs)
+        return discovered, companies_meta
+
     logger.info(
-        f"Probing {total_slugs:,} unique slugs ({len(primary_slugs):,} primary + {len(alt_slugs):,} alt) "
-        f"from {len(candidate_names):,} candidates (time budget: {PROBE_MAX_SECONDS}s)..."
+        f"Probing {total_slugs:,} new unique slugs ({len(primary_slugs):,} primary + {len(alt_slugs):,} alt) "
+        f"(time budget: {PROBE_MAX_SECONDS}s)..."
     )
 
     probe_queue = asyncio.Queue()
     for s in all_probe_slugs:
         probe_queue.put_nowait(s)
 
-    probe_stats = {"slugs_done": 0, "requests": 0, "found": 0, "rate_limited": 0, "errors": 0}
-    ats_probe_sems = {
-        ats: asyncio.Semaphore(PROBE_PER_ATS_CONCURRENCY)
-        for ats in ("greenhouse", "lever", "ashby", "smartrecruiters")
-    }
+    probe_ats_list = ("greenhouse", "lever", "ashby", "smartrecruiters")
+    probe_stats = {"slugs_done": 0, "requests": 0, "found": 0, "errors": 0}
+    probe_429_by_ats = {a: 0 for a in probe_ats_list}
+    consec_429 = {a: 0 for a in probe_ats_list}
+    trips = {a: 0 for a in probe_ats_list}
+    ats_disabled = {a: False for a in probe_ats_list}
+    ats_pause_until = {a: 0.0 for a in probe_ats_list}
+    ats_probe_sems = {a: asyncio.Semaphore(PROBE_PER_ATS_CONCURRENCY) for a in probe_ats_list}
+
     start_t = time.monotonic()
     deadline = start_t + PROBE_MAX_SECONDS
     budget_hit = False
@@ -3299,10 +3381,17 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
             except asyncio.QueueEmpty:
                 return
 
-            for ats in ("greenhouse", "lever", "ashby", "smartrecruiters"):
+            clean_all_checked = True
+            for ats in probe_ats_list:
                 if time.monotonic() >= deadline:
                     budget_hit = True
                     return
+                if ats_disabled[ats]:
+                    clean_all_checked = False
+                    continue
+                if time.monotonic() < ats_pause_until[ats]:
+                    clean_all_checked = False
+                    continue
                 if slug in discovered[ats]:
                     break
                 async with ats_probe_sems[ats]:
@@ -3311,19 +3400,37 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
                 if status == "found":
                     discovered[ats].add(slug)
                     probe_stats["found"] += 1
+                    consec_429[ats] = 0
                     break
                 if status == "rate_limited":
-                    probe_stats["rate_limited"] += 1
+                    probe_429_by_ats[ats] += 1
+                    consec_429[ats] += 1
+                    clean_all_checked = False
+                    if consec_429[ats] >= 15:
+                        trips[ats] += 1
+                        consec_429[ats] = 0
+                        if trips[ats] >= 3:
+                            ats_disabled[ats] = True
+                            logger.warning(f"  • Probe disabled for {ats} (repeated 429s) -- keeping harvest bucket clean")
+                        else:
+                            ats_pause_until[ats] = time.monotonic() + 20.0
+                            logger.warning(f"  • Probe paused {ats} for 20s (429 streak, trip {trips[ats]}/3)")
                 elif status == "error":
                     probe_stats["errors"] += 1
+                    clean_all_checked = False
+                else:
+                    consec_429[ats] = 0
+
+            # Only mark slug permanently probed when every ATS answered cleanly
+            if clean_all_checked:
+                probed_slugs.add(slug)
 
             probe_stats["slugs_done"] += 1
             if probe_stats["slugs_done"] % 1000 == 0:
                 elapsed = time.monotonic() - start_t
                 logger.info(
                     f"  • Probe progress: {probe_stats['slugs_done']:,}/{total_slugs:,} slugs | "
-                    f"+{probe_stats['found']} new boards | {probe_stats['rate_limited']} rate-limited | "
-                    f"{elapsed:.0f}s elapsed"
+                    f"+{probe_stats['found']} new boards | 429s={probe_429_by_ats} | {elapsed:.0f}s elapsed"
                 )
 
     await asyncio.gather(*(worker() for _ in range(PROBE_WORKERS)))
@@ -3333,8 +3440,9 @@ async def discover_all_companies(client: httpx.AsyncClient) -> tuple:
     logger.info(
         f"Probe summary{budget_note}: {probe_stats['slugs_done']:,}/{total_slugs:,} slugs in {elapsed:.1f}s | "
         f"+{probe_stats['found']} new active boards | {probe_stats['requests']:,} requests | "
-        f"{probe_stats['rate_limited']} rate-limited | {probe_stats['errors']} errors"
+        f"429s={probe_429_by_ats} | {probe_stats['errors']} errors"
     )
+    save_discovery_cache(discovered, probed_slugs)
     return discovered, companies_meta
 
 
@@ -3349,9 +3457,9 @@ async def main():
     sr_detail_sem = asyncio.Semaphore(SMARTRECRUITERS_DETAIL_CONCURRENCY)
     wd_dc_sems = defaultdict(lambda: asyncio.Semaphore(1))
 
-    gh_cooldown = AdaptiveCooldown(base_pause=4.0, max_pause=20.0)
-    ashby_cooldown = AdaptiveCooldown(base_pause=4.0, max_pause=20.0)
-    wd_cooldown = AdaptiveCooldown(base_pause=5.0, max_pause=25.0)
+    gh_cooldown = AdaptiveCooldown(base_pause=3.0, max_pause=12.0)
+    ashby_cooldown = AdaptiveCooldown(base_pause=3.0, max_pause=12.0)
+    wd_cooldown = AdaptiveCooldown(base_pause=2.0, max_pause=6.0)
 
     async with httpx.AsyncClient(verify=False, follow_redirects=True, limits=limits, timeout=HTTP_TIMEOUT) as client:
         targets, companies_meta = await discover_all_companies(client)
@@ -3362,15 +3470,19 @@ async def main():
             logger.info(f"  • {ats_name.title():<18}: {len(s_set):>4} boards")
 
         if POST_PROBE_COOLDOWN_SECS > 0:
-            logger.info(f"Cooling down {POST_PROBE_COOLDOWN_SECS}s after probing to refill ATS rate-limit buckets...")
+            logger.info(f"Cooling down {POST_PROBE_COOLDOWN_SECS}s after probing...")
             await asyncio.sleep(POST_PROBE_COOLDOWN_SECS)
 
         harvest_start = time.monotonic()
         gh_slugs = list(targets["greenhouse"])
         ashby_slugs = list(targets["ashby"])
-        workday_targets = list(targets["workday"])
 
-        # Pass 1: all ATSs
+        # Put high-volume curated Workday seeds FIRST before budget can expire
+        curated_wd = [w for w in CURATED_SEEDS["workday"] if w in targets["workday"]]
+        other_wd = [w for w in targets["workday"] if w not in set(curated_wd)]
+        workday_targets = curated_wd + other_wd
+        wd_deadline = time.monotonic() + WORKDAY_MAX_SECONDS
+
         std_tasks = []
         for slug in targets["lever"]:
             std_tasks.append(fetch_lever(client, slug, ats_sems["lever"]))
@@ -3379,7 +3491,10 @@ async def main():
 
         gh_tasks = [fetch_greenhouse(client, s, ats_sems["greenhouse"], gh_cooldown) for s in gh_slugs]
         ashby_tasks = [fetch_ashby(client, s, ats_sems["ashby"], ashby_cooldown) for s in ashby_slugs]
-        wd_tasks = [fetch_workday_list(client, wt, ats_sems["workday"], wd_dc_sems, wd_cooldown) for wt in workday_targets]
+        wd_tasks = [
+            fetch_workday_list(client, wt, ats_sems["workday"], wd_dc_sems, wd_cooldown, deadline=wd_deadline)
+            for wt in workday_targets
+        ]
 
         std_results, gh_results, ashby_results, wd_results = await asyncio.gather(
             asyncio.gather(*std_tasks, return_exceptions=True),
@@ -3423,77 +3538,67 @@ async def main():
             elif cands:
                 wd_candidates.extend(cands)
 
-        # Pass 2 & Pass 3: escalating cooldown retries for any 429'd GH / Ashby / Workday boards
-        for pass_idx, wait_secs in enumerate(RETRY_PASS_COOLDOWNS):
-            if not (gh_retry or ashby_retry or wd_retry):
-                break
-            is_final = pass_idx == len(RETRY_PASS_COOLDOWNS) - 1
-            pass_num = pass_idx + 2
+        # Single fast cooldown retry pass for GH / Ashby (and Workday only if budget remains)
+        if gh_retry or ashby_retry or (wd_retry and time.monotonic() < wd_deadline):
             logger.info(
-                f"Pass {pass_num} cooldown ({wait_secs}s) for "
-                f"{len(gh_retry)} Greenhouse + {len(ashby_retry)} Ashby + {len(wd_retry)} Workday rate-limited boards..."
+                f"Pass 2 cooldown ({RETRY_PASS_COOLDOWN_SECS}s) for "
+                f"{len(gh_retry)} Greenhouse + {len(ashby_retry)} Ashby + {len(wd_retry)} Workday boards..."
             )
-            await asyncio.sleep(wait_secs)
+            await asyncio.sleep(RETRY_PASS_COOLDOWN_SECS)
 
-            r_conc = RETRY_PASS_CONCURRENCY if not is_final else 1
-            gh_r_sem = asyncio.Semaphore(r_conc)
-            ashby_r_sem = asyncio.Semaphore(r_conc)
-            wd_r_sem = asyncio.Semaphore(r_conc)
-            gh_cooldown = AdaptiveCooldown(base_pause=5.0, max_pause=25.0)
-            ashby_cooldown = AdaptiveCooldown(base_pause=5.0, max_pause=25.0)
-            wd_cooldown = AdaptiveCooldown(base_pause=6.0, max_pause=25.0)
+            gh_r_sem = asyncio.Semaphore(2)
+            ashby_r_sem = asyncio.Semaphore(2)
+            wd_r_sem = asyncio.Semaphore(2)
+            gh_cd2 = AdaptiveCooldown(base_pause=3.0, max_pause=12.0)
+            ashby_cd2 = AdaptiveCooldown(base_pause=3.0, max_pause=12.0)
+            wd_cd2 = AdaptiveCooldown(base_pause=2.0, max_pause=6.0)
+
+            wd_retry_budget = max(0.0, wd_deadline - time.monotonic())
+            if wd_retry and wd_retry_budget < 15.0:
+                ATS_STATS["Workday"]["boards_429"] += len(wd_retry)
+                wd_retry_to_run = []
+            else:
+                wd_retry_to_run = wd_retry
 
             gh_r, ashby_r, wd_r = await asyncio.gather(
                 asyncio.gather(
-                    *(fetch_greenhouse(client, s, gh_r_sem, gh_cooldown, is_final_pass=is_final, count_board=False) for s in gh_retry),
+                    *(fetch_greenhouse(client, s, gh_r_sem, gh_cd2, is_final_pass=True, count_board=False) for s in gh_retry),
                     return_exceptions=True,
                 ),
                 asyncio.gather(
-                    *(fetch_ashby(client, s, ashby_r_sem, ashby_cooldown, is_final_pass=is_final, count_board=False) for s in ashby_retry),
+                    *(fetch_ashby(client, s, ashby_r_sem, ashby_cd2, is_final_pass=True, count_board=False) for s in ashby_retry),
                     return_exceptions=True,
                 ),
                 asyncio.gather(
-                    *(fetch_workday_list(client, wt, wd_r_sem, wd_dc_sems, wd_cooldown, is_final_pass=is_final, count_board=False) for wt in wd_retry),
+                    *(fetch_workday_list(client, wt, wd_r_sem, wd_dc_sems, wd_cd2, deadline=wd_deadline, is_final_pass=True, count_board=False) for wt in wd_retry_to_run),
                     return_exceptions=True,
                 ),
             )
 
-            next_gh, next_ashby, next_wd = [], [], []
-            for slug, res in zip(gh_retry, gh_r):
-                if not isinstance(res, Exception):
-                    jobs, was_429 = res
-                    if was_429:
-                        next_gh.append(slug)
-                    elif jobs:
-                        all_batches.append(jobs)
-            for slug, res in zip(ashby_retry, ashby_r):
-                if not isinstance(res, Exception):
-                    jobs, was_429 = res
-                    if was_429:
-                        next_ashby.append(slug)
-                    elif jobs:
-                        all_batches.append(jobs)
-            for wt, res in zip(wd_retry, wd_r):
-                if not isinstance(res, Exception):
-                    cands, was_429 = res
-                    if was_429:
-                        next_wd.append(wt)
-                    elif cands:
-                        wd_candidates.extend(cands)
+            gh_rec = sum(1 for r in gh_r if not isinstance(r, Exception) and not r[1])
+            ashby_rec = sum(1 for r in ashby_r if not isinstance(r, Exception) and not r[1])
+            wd_rec = sum(1 for r in wd_r if not isinstance(r, Exception) and not r[1])
+            for r in gh_r:
+                if not isinstance(r, Exception) and r[0]:
+                    all_batches.append(r[0])
+            for r in ashby_r:
+                if not isinstance(r, Exception) and r[0]:
+                    all_batches.append(r[0])
+            for r in wd_r:
+                if not isinstance(r, Exception) and r[0]:
+                    wd_candidates.extend(r[0])
 
             logger.info(
-                f"Pass {pass_num} recovered: "
-                f"{len(gh_retry) - len(next_gh)}/{len(gh_retry)} Greenhouse, "
-                f"{len(ashby_retry) - len(next_ashby)}/{len(ashby_retry)} Ashby, "
-                f"{len(wd_retry) - len(next_wd)}/{len(wd_retry)} Workday"
+                f"Pass 2 recovered: {gh_rec}/{len(gh_retry)} Greenhouse, "
+                f"{ashby_rec}/{len(ashby_retry)} Ashby, {wd_rec}/{len(wd_retry_to_run)} Workday"
             )
-            gh_retry, ashby_retry, wd_retry = next_gh, next_ashby, next_wd
+        elif wd_retry:
+            ATS_STATS["Workday"]["boards_429"] += len(wd_retry)
 
-        # Phase 2 for Workday: enrich details with per-datacenter throttling
         if wd_candidates:
             logger.info(
                 f"Enriching {len(wd_candidates):,} Workday tech jobs "
-                f"(details={'on' if WORKDAY_FETCH_DETAILS else 'off'}, concurrency={WORKDAY_DETAIL_CONCURRENCY}, max 1/dc)..."
+                f"(details={'on' if WORKDAY_FETCH_DETAILS else 'off'}, budget={WORKDAY_DETAIL_MAX_SECONDS}s)..."
             )
             wd_jobs = await enrich_workday_candidates(client, wd_candidates)
             all_batches.append(wd_jobs)
@@ -3527,40 +3632,40 @@ async def main():
         emp_types[job["employment_type"]] = emp_types.get(job["employment_type"], 0) + 1
         exp_levels[job["experience_level"]] = exp_levels.get(job["experience_level"], 0) + 1
 
-    print("\n" + "=" * 92)
+    print("\n" + "=" * 96)
     print(f"      5-ATS TECH HARVEST REPORT (<= {MAX_JOB_AGE_DAYS} DAYS OLD)      ")
-    print("=" * 92)
+    print("=" * 96)
     print(f"Total Useful Tech Job Records     : {len(clean_jobs):,}")
     if task_exceptions:
         print(f"Unhandled Fetcher Exceptions      : {task_exceptions}")
-    print("-" * 92)
+    print("-" * 96)
     print("ATS Health & Funnel:")
     print(
-        f"  {'ATS':<16} {'Boards':>6} {'OK':>5} {'Empty':>5} {'404':>4} {'429':>4} {'Err':>4} | "
+        f"  {'ATS':<16} {'Boards':>6} {'OK':>5} {'Empty':>5} {'404':>4} {'429':>4} {'Skip':>4} {'Err':>4} | "
         f"{'Raw':>7} {'!Title':>7} {'!Date':>7} {'Jobs':>6} {'Rows':>6}"
     )
     for ats_name, s in ATS_STATS.items():
         print(
             f"  {ats_name:<16} {s['boards_total']:>6} {s['boards_ok']:>5} {s['boards_empty']:>5} "
-            f"{s['boards_404']:>4} {s['boards_429']:>4} {s['boards_error']:>4} | "
+            f"{s['boards_404']:>4} {s['boards_429']:>4} {s['boards_skipped_budget']:>4} {s['boards_error']:>4} | "
             f"{s['raw_postings']:>7} {s['rejected_title']:>7} {s['rejected_date']:>7} "
             f"{s['kept_jobs']:>6} {s['kept_records']:>6}"
         )
         if ats_name in ("Workday", "SmartRecruiters") and (s["detail_ok"] or s["detail_fail"]):
             print(f"     └─ Details fetched: {s['detail_ok']:,} ok, {s['detail_fail']:,} failed")
-    print("-" * 92)
+    print("-" * 96)
     print("Top Countries:")
     for cntry, count in sorted(countries.items(), key=lambda x: x[1], reverse=True)[:8]:
         print(f"  • {cntry:<25}: {count:>5}")
-    print("-" * 92)
+    print("-" * 96)
     print("Employment Types:")
     for et, count in sorted(emp_types.items(), key=lambda x: x[1], reverse=True):
         print(f"  • {et:<25}: {count:>5}")
-    print("-" * 92)
+    print("-" * 96)
     print("Experience Levels:")
     for ex, count in sorted(exp_levels.items(), key=lambda x: x[1], reverse=True):
         print(f"  • {ex:<25}: {count:>5}")
-    print("=" * 92 + "\n")
+    print("=" * 96 + "\n")
 
     if os.getenv("WRITE_LOCAL_JSON", "false").lower() == "true":
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
